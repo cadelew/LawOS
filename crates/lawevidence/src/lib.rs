@@ -1,0 +1,208 @@
+//! From a question to the evidence that answers it.
+//!
+//! ```text
+//! question ──route──> plan ──retrieve──> seeds ──expand──> reached ──compile──> package
+//!                                          │                  │            │
+//!                                    lawsearch            lawdoc::graph  lawprompt
+//! ```
+//!
+//! [`lawsearch`] finds provisions that *match*. This crate decides which ones are
+//! *sufficient*: the definitions they depend on, the sections they cite, and the
+//! exceptions that qualify them — then fits the result into a token budget
+//! measured on the real rendered prompt.
+//!
+//! # The one rule everything else serves
+//!
+//! A targeted search that finds nothing has learned that it found nothing. It has
+//! not learned that there is nothing. Only an exhaustive plan with a clean
+//! coverage certificate can support a negative conclusion, and
+//! [`CoverageMode::InsufficientCoverage`] is what a miss returns instead
+//! (plan §8.15).
+
+pub mod compile;
+pub mod coverage;
+pub mod expand;
+pub mod route;
+pub mod schema;
+pub mod verify;
+
+pub use compile::{CompileOptions, CoverageMode, EvidencePackage, OmissionReason, compile};
+pub use coverage::{CoverageCertificate, SkipReason};
+pub use expand::{ExpansionLimits, GraphPath, Reached, expand};
+pub use route::{QueryPlan, route};
+pub use verify::{Claim, Verdict, verify};
+
+use lawdoc::{LawDocument, LegalGraph, NodeId};
+use lawprompt::{CompileError, CompiledPrompt, PromptCompiler};
+use lawsearch::Index;
+use lawsearch::analyze::AnalyzeOptions;
+
+/// Everything one question produced, for an answer and for a trace.
+#[derive(Debug, Clone)]
+pub struct Answered {
+    /// How the question was classified.
+    pub plan: QueryPlan,
+    /// Nodes retrieval proposed, before expansion.
+    pub seeds: Vec<NodeId>,
+    /// The evidence selected.
+    pub package: EvidencePackage,
+    /// Exact prompt bytes and canonical token IDs authorized for the worker.
+    pub prompt: CompiledPrompt,
+}
+
+/// Everything [`answer`] needs beyond the document itself.
+#[derive(Debug, Clone)]
+pub struct AnswerOptions {
+    /// Budget, document identifier, and system policy.
+    pub compile: CompileOptions,
+    /// Tokenization rules, shared with the index that was built.
+    pub analyze: AnalyzeOptions,
+    /// How far graph expansion may travel.
+    pub limits: ExpansionLimits,
+    /// Highest-ranked candidates admitted as expansion seeds.
+    ///
+    /// # Why this cannot be unbounded
+    ///
+    /// Seeds all sit at depth zero, so expansion drains them before following a
+    /// single edge. Feeding it every node `search` matched means
+    /// [`ExpansionLimits::max_nodes`] is exhausted by seeds and **the graph never
+    /// runs** — no definitions, no exceptions, no parents. Precisely the queries
+    /// that need expansion most are the ones that suppress it, because a long
+    /// natural-language question matches more nodes:
+    ///
+    /// > "Does one party have the right to terminate or is consent or notice
+    /// > required of the counterparty if such party undergoes a change of
+    /// > control, such as a merger, stock sale, transfer of all or substantially
+    /// > all of its assets or business, or assignment by operation of law?"
+    ///
+    /// Sixteen scoring terms, matching most of the agreement. Measured on CUAD,
+    /// Change of Control recall was 0.034 with unbounded seeds: the package
+    /// filled with whichever forty nodes ranked highest, and long definition
+    /// text outscores a short operative clause when scores are summed across
+    /// that many terms.
+    ///
+    /// Keeping this well under `max_nodes` reserves room for the dependencies
+    /// that make a clause readable.
+    ///
+    /// # Choosing the value
+    ///
+    /// Swept over 526 CUAD questions against a budget-matched fixed-chunk
+    /// baseline:
+    ///
+    /// ```text
+    /// seeds  pipeline  baseline  prefill  recall per 1k tokens
+    ///     4     0.546     0.512     3264                 1.673
+    ///     8     0.577     0.593     3863                 1.494
+    ///    16     0.614     0.646     4357                 1.409
+    ///    32     0.621     0.654     4534                 1.370
+    /// ```
+    ///
+    /// Absolute recall rises with seeds and saturates at 32; efficiency falls
+    /// monotonically. The two curves **cross between 4 and 8**: below it the
+    /// structured pipeline beats the baseline, above it the baseline wins.
+    ///
+    /// That crossover is the architecture's actual claim rather than an
+    /// embarrassment. Given enough budget to send half the contract, cutting it
+    /// into big windows works fine — structure earns its keep when the budget is
+    /// tight, which is the regime plan §8.6 specifies (2K–6K for targeted
+    /// questions). Four seeds lands at 3.3K and is the point where the claim
+    /// holds; raising it buys absolute recall at worsening efficiency and loses
+    /// the comparison.
+    pub max_seeds: usize,
+}
+
+impl Default for AnswerOptions {
+    fn default() -> Self {
+        Self {
+            compile: CompileOptions::default(),
+            analyze: AnalyzeOptions::default(),
+            limits: ExpansionLimits::default(),
+            // Four of forty. Leaves nine tenths of the node budget for the
+            // definitions, exceptions, and parents that make those four
+            // readable — which is the reason the graph exists — and sits on the
+            // winning side of the crossover documented above.
+            max_seeds: 4,
+        }
+    }
+}
+
+/// Route, retrieve, expand, and compile in one call.
+///
+/// # Errors
+///
+/// Propagates [`CompileError`] from prompt compilation.
+pub fn answer(
+    document: &LawDocument,
+    graph: &LegalGraph,
+    index: &Index,
+    question: &str,
+    compiler: &PromptCompiler,
+    options: &AnswerOptions,
+) -> Result<Answered, CompileError> {
+    let analyze_options = &options.analyze;
+    let limits = &options.limits;
+    let plan = route(question, document, analyze_options);
+
+    let seeds: Vec<NodeId> = match &plan {
+        QueryPlan::DirectAddress { written } => document
+            .by_address(written)
+            .map(|node| vec![node.id])
+            .unwrap_or_default(),
+        QueryPlan::Definition { term } => document
+            .definition(term)
+            .map(|node| vec![node.id])
+            .unwrap_or_default(),
+        // Capped. Every seed occupies a depth-zero slot, so an uncapped list
+        // starves expansion of the budget it needs to follow a single edge.
+        QueryPlan::Focused => lawsearch::search(index, document, question, analyze_options)
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .take(options.max_seeds)
+                    .map(|c| c.node_id)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // Every node with text, in document order. Expensive by design: this is
+        // the only plan that can support a claim of absence.
+        QueryPlan::Exhaustive => document
+            .iter_nodes()
+            .filter(|node| !node.text.trim().is_empty())
+            .map(|node| node.id)
+            .collect(),
+    };
+
+    let reached = expand(document, graph, &seeds, limits);
+    let mut package = compile::compile(
+        document,
+        graph,
+        &reached,
+        question,
+        compiler,
+        &options.compile,
+    )?;
+
+    // A focused plan may never report absence, however much it examined. An
+    // exhaustive one keeps whatever coverage compilation assigned.
+    if matches!(plan, QueryPlan::Exhaustive) && package.coverage == CoverageMode::Focused {
+        package.coverage = CoverageMode::Exhaustive;
+    }
+
+    let included: Vec<_> = package
+        .included()
+        .map(|node| (node, GraphPath::default()))
+        .collect();
+    let prompt = compiler.compile(&compile::request_for(
+        document,
+        &included,
+        question,
+        &options.compile,
+    ))?;
+
+    Ok(Answered {
+        plan,
+        seeds,
+        package,
+        prompt,
+    })
+}

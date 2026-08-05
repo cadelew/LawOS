@@ -1,0 +1,32 @@
+[package]
+name = "lawevidence"
+description = "Query routing, graph expansion, and token-budgeted evidence packages for LawOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lawdoc = { path = "../lawdoc" }
+lawsearch = { path = "../lawsearch" }
+# The token budget is only meaningful once the prompt has been rendered:
+# escaping untrusted text expands it, so a package that fits beforehand can
+# overflow afterwards. Measuring against `PromptCompiler` rather than against raw
+# text is the whole point, which makes this a real dependency rather than a
+# layering violation.
+lawprompt = { path = "../lawprompt" }
+# NFC for quote comparison; see `verify`.
+unicode-normalization = "0.1"
+# The structured answer in `schema` is a wire format in both directions: it is
+# what a trained model emits and what supervised targets are written in. Both
+# sides must be the same bytes, so it is derived once rather than hand-rolled.
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+lawtoken = { path = "../lawtoken" }
+
+[lints]
+workspace = true

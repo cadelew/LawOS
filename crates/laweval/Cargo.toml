@@ -1,0 +1,23 @@
+[package]
+name = "laweval"
+description = "Labelled-corpus measurement and baselines for LawOS retrieval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lawsearch = { path = "../lawsearch" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+lawdoc = { path = "../lawdoc" }
+lawevidence = { path = "../lawevidence" }
+lawprompt = { path = "../lawprompt" }
+lawtoken = { path = "../lawtoken" }
+
+[lints]
+workspace = true
