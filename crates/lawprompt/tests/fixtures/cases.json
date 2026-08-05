@@ -1,0 +1,83 @@
+[
+  {
+    "name": "system_user_nonthinking",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "May Buyer assign the agreement without consent?" }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "user_only_nonthinking",
+    "messages": [{ "role": "user", "content": "What is the governing law?" }],
+    "enable_thinking": false
+  },
+  {
+    "name": "empty_system",
+    "messages": [
+      { "role": "system", "content": "" },
+      { "role": "user", "content": "What is the governing law?" }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "empty_question",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "" }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "multiline_user",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "line one\nline two\n\nline four" }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "trailing_newline_user",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "ends with a newline\n" }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "unicode_typography",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "the “Agreement” — including §§ 4.2(a)(iii) — governs" }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "evidence_frame",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      {
+        "role": "user",
+        "content": "[EVIDENCE id=\"node-0042\" document=\"msa-v3\" section=\"12.4\" page=\"37\"]\nNeither party may assign this Agreement without the prior written consent of the other party.\n[/EVIDENCE]\n\nMay Buyer assign the agreement without consent?"
+      }
+    ],
+    "enable_thinking": false
+  },
+  {
+    "name": "thinking_enabled",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "May Buyer assign the agreement without consent?" }
+    ],
+    "enable_thinking": true
+  },
+  {
+    "name": "no_generation_prompt",
+    "messages": [
+      { "role": "system", "content": "You analyze only the supplied agreement." },
+      { "role": "user", "content": "May Buyer assign the agreement without consent?" }
+    ],
+    "add_generation_prompt": false,
+    "enable_thinking": false
+  }
+]

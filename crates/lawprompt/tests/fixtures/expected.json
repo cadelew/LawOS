@@ -1,0 +1,42 @@
+[
+  {
+    "name": "system_user_nonthinking",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\nMay Buyer assign the agreement without consent?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "user_only_nonthinking",
+    "rendered": "<|im_start|>user\nWhat is the governing law?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "empty_system",
+    "rendered": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nWhat is the governing law?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "empty_question",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "multiline_user",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\nline one\nline two\n\nline four<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "trailing_newline_user",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\nends with a newline\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "unicode_typography",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\nthe “Agreement” — including §§ 4.2(a)(iii) — governs<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "evidence_frame",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\n[EVIDENCE id=\"node-0042\" document=\"msa-v3\" section=\"12.4\" page=\"37\"]\nNeither party may assign this Agreement without the prior written consent of the other party.\n[/EVIDENCE]\n\nMay Buyer assign the agreement without consent?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+    "name": "thinking_enabled",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\nMay Buyer assign the agreement without consent?<|im_end|>\n<|im_start|>assistant\n"
+  },
+  {
+    "name": "no_generation_prompt",
+    "rendered": "<|im_start|>system\nYou analyze only the supplied agreement.<|im_end|>\n<|im_start|>user\nMay Buyer assign the agreement without consent?<|im_end|>\n"
+  }
+]
