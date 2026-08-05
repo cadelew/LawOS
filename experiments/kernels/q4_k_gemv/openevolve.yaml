@@ -1,0 +1,84 @@
+max_iterations: 20
+checkpoint_interval: 1
+log_level: INFO
+random_seed: 7
+language: metal
+file_suffix: .metal
+max_tasks_per_child: 1
+
+llm:
+  provider: codex_cli
+  models:
+    - name: default
+      provider: codex_cli
+      weight: 1.0
+      timeout: 900
+      retries: 2
+      retry_delay: 5
+
+prompt:
+  system_message: |
+    You are optimizing the complete Metal helper inside EVOLVE-BLOCK for
+    batch-one Q4_K GEMV on an Apple M4 GPU. The bottleneck is shader instruction
+    throughput: Q4_K consumes about 69% of decode GPU time, the shader reports
+    about 88% instruction-throughput limiting, 152 registers, and zero spills.
+
+    Keep the exact helper name and signature. Preserve the native 144-byte Q4_K
+    layout, float accumulation, canonical output addressing and bounds, four
+    rows per simdgroup, and one simdgroup per threadgroup. Do not add host kernel
+    entry points, includes, macros, external symbols, assembly, atomics,
+    barriers, unbounded loops, or evaluator changes. Prefer substantive changes
+    to unpacking, scale/min extraction, address arithmetic, row reuse, live
+    ranges, or instruction scheduling. Prior vector-dot, expanded-scale,
+    contiguous-repack, and cosmetic unroll experiments did not clear the gate.
+
+    Return only exact SEARCH/REPLACE blocks. Make the smallest mutation that
+    tests one clear hypothesis. Never change text outside EVOLVE-BLOCK.
+  num_top_programs: 3
+  num_diverse_programs: 2
+  include_artifacts: true
+  max_artifact_bytes: 20000
+  use_template_stochasticity: true
+  suggest_simplification_after_chars: 60000
+
+database:
+  in_memory: false
+  population_size: 24
+  archive_size: 16
+  num_islands: 3
+  elite_selection_ratio: 0.25
+  exploitation_ratio: 0.65
+  exploration_ratio: 0.35
+  migration_interval: 8
+  migration_rate: 0.15
+  feature_dimensions:
+    - source_lines
+    - median_speedup_percent
+  feature_bins: 8
+  similarity_threshold: 0.995
+  log_prompts: true
+
+evaluator:
+  timeout: 2400
+  max_retries: 0
+  parallel_evaluations: 1
+  cascade_evaluation: true
+  cascade_thresholds:
+    - 0.5
+    - 0.0
+  use_llm_feedback: false
+  enable_artifacts: true
+
+diff_based_evolution: true
+max_code_length: 65536
+early_stopping_patience: 12
+convergence_threshold: 0.25
+early_stopping_metric: combined_score
+
+evolution_trace:
+  enabled: true
+  format: jsonl
+  include_code: false
+  include_prompts: true
+  buffer_size: 1
+  compress: false

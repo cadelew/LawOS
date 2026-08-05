@@ -1,0 +1,2 @@
+# OpenEvolve 0.3.2 contains the process-safe provider hooks used by this adapter.
+openevolve==0.3.2
