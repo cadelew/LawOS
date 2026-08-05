@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "handle": "model/mock-contract-base@1",
+      "model_id": "mock-contract-base",
+      "revision": "1",
+      "priority": 0,
+      "workflows": ["contract_qa"]
+    }
+  ],
+  "adapters": [],
+  "capabilities": [
+    {
+      "handle": "local-contract-reader",
+      "allowed_models": ["model/mock-contract-base@1"],
+      "allowed_adapters": []
+    }
+  ]
+}

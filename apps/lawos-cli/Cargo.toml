@@ -1,0 +1,28 @@
+[package]
+name = "lawos-cli"
+description = "Command-line client for LawOS retrieval and measurement"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lawdoc = { path = "../../crates/lawdoc" }
+laweval = { path = "../../crates/laweval" }
+lawevidence = { path = "../../crates/lawevidence" }
+lawprompt = { path = "../../crates/lawprompt" }
+lawos-protocol = { path = "../../crates/lawos-protocol" }
+lawsearch = { path = "../../crates/lawsearch" }
+lawtoken = { path = "../../crates/lawtoken" }
+# Content hashes on every training example: plan §7.7 requires a source
+# identifier and an immutable content hash per example, and the split is assigned
+# by hashing the document family so it does not move as the corpus grows.
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
