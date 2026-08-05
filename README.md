@@ -1,1 +1,105 @@
 # LawOS
+
+LawOS is a local execution and evidence system for narrow legal workflows. The
+repository is beginning with the control-plane fundamentals: explicit job
+lifecycles, authorization boundaries, scheduling, worker supervision, and
+auditable state transitions.
+
+## Current milestone
+
+The first mock request lifecycle is end to end. `lawos ask` compiles an
+addressable, token-budgeted evidence package and canonical prompt IDs, submits a
+job to `lawosd`, then receives evidence, deterministic mock tokens, and a
+terminal completion. The daemon owns queueing, cancellation, worker failures,
+and an append-only lifecycle audit.
+
+The current measurement does **not** yet clear the phase gate: against a
+budget-matched fixed-chunk baseline over 526 CUAD questions, complete-evidence
+recall is 0.691 against 0.667 at 8% more prefill. Per-category results and the
+reasoning are in [the learning log](docs/learning-log.md).
+
+## Workspace organization
+
+```text
+apps/
+  lawos-cli/          Ask one question, or measure retrieval against CUAD
+  lawosd/             Daemon binary and dependency-composition root
+crates/
+  lawos-core/         Pure domain types, invariants, and state transitions
+  lawos-protocol/     Versioned local client/daemon messages and framing
+  lawtoken/           Canonical tokenizer execution and the prompt ABI
+  lawprompt/          Prompt rendering and control-token isolation
+  lawrt-mac/          llama.cpp inference worker on Apple Metal
+  lawdoc/             Contract structure recovery, document IR, legal graph
+  lawsearch/          Legal analyzer, BM25, positional phrase search
+  lawevidence/        Query routing, graph expansion, evidence packages
+  laweval/            Labelled-corpus measurement and baselines
+  scratch/            Throwaway exploration; nothing here is promoted code
+lawtrain/             Offline supervised fine-tuning; never on the serving path
+docs/
+  architecture/       Current architectural boundaries and conventions
+  decisions/          Immutable architecture decision records (ADRs)
+  learning-log.md     What was tried, what broke, what was learned
+```
+
+Only create a new crate when it establishes a real compilation or dependency
+boundary. Proposed future areas such as protocol, persistence, and native
+workers should not become crates until their interfaces are exercised by working
+code.
+
+## Development commands
+
+```sh
+cargo build --workspace
+cargo test --workspace --no-fail-fast
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
+
+`--no-fail-fast` matters: cargo stops after the first failing test *binary*, so a
+red integration test silently prevents every later suite from running at all.
+
+## Trying it
+
+`ask` and `eval` need the pinned tokenizer (`scripts/fetch-tokenizer.sh`). Start
+the daemon before `ask`; `eval` also needs CUAD labels, which are derived rather
+than vendored:
+
+```sh
+./.venv/bin/python scripts/prep-cuad.py --limit 60
+
+cargo run -p lawosd
+
+cargo run -p lawos-cli -- ask \
+  --doc artifacts/corpus/extracted/armstrong-ip.txt \
+  --question "May Arizona assign the Assigned Copyrights without consent?"
+
+# From another terminal while a job is queued or running:
+cargo run -p lawos-cli -- cancel --job 1
+
+cargo run --release -p lawos-cli -- eval --limit 40
+```
+
+`eval` also prints the measured prefill distribution and the operating points to
+pass to the runtime profiler's `--prompt-lengths`. Its defaults are round numbers
+that step over the range the pipeline actually produces, and a kernel gated on a
+shape the product never emits is gated on nothing.
+
+## Training
+
+`export-sft` runs the pipeline over the labelled corpus and writes supervised
+targets, in Rust, so the training prompt is byte-identical to the served one:
+
+```sh
+cargo run --release -p lawos-cli -- export-sft --limit 1000
+```
+
+Every citation it writes is checked by the production verifier first, so the set
+cannot teach the model to cite a section it was not shown. See
+[lawtrain](lawtrain/README.md) for the recipe and for why supervised fine-tuning
+comes before domain-adaptive pretraining.
+
+See [the workspace architecture](docs/architecture/workspace.md) before adding
+a crate or introducing an infrastructure dependency. The staged lifecycle,
+`lawrt-mac`, structured-answer, and metrics plan is in
+[request lifecycle](docs/architecture/request-lifecycle.md).
