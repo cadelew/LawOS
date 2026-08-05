@@ -1,0 +1,26 @@
+/target/
+/.idea/
+/.vscode/
+.DS_Store
+
+# Local runtime state. Durable fixtures belong under tests/fixtures instead.
+*.db
+*.db-shm
+*.db-wal
+*.sock
+
+# Downloaded model/tokenizer artifacts. Reproduce with scripts/fetch-tokenizer.sh,
+# which pins an immutable upstream revision. Vendor these into a signed package
+# later, when there is a real release to sign.
+/artifacts/
+
+# Local environment and secrets.
+.env
+.env.*
+!.env.example
+
+
+# Python venv for reference-implementation parity checks.
+/.venv/
+__pycache__/
+*.py[cod]
