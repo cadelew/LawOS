@@ -1,0 +1,47 @@
+MASTER SERVICES AGREEMENT
+
+This Master Services Agreement (this "Agreement") is entered into as of
+December 31, 2026, by and between Acme Holdings, Inc. ("Buyer") and
+Zenith Systems LLC ("Seller").
+
+ARTICLE I
+Definitions
+
+1.1 Defined Terms. The following terms have the meanings set forth below.
+
+1.2 "Affiliate" means any entity that directly or indirectly controls, is
+controlled by, or is under common control with a Party.
+
+1.3 "Change of Control" means any transaction in which more than 50% of the
+voting securities of a Party are transferred to a third party.
+
+ARTICLE II
+Payment Terms
+
+2.1 Fees. Buyer shall pay Seller $1,250,000.00 within 30 days of invoice.
+
+2.2 Late Payment. Amounts not paid when due shall accrue interest at 5.25%
+per annum.
+
+ARTICLE XII
+Miscellaneous
+
+12.4 Assignment. Neither party may assign this Agreement without the prior
+written consent of the other party, except:
+
+(a) to an Affiliate of the assigning party, provided that the assigning
+party remains liable for all obligations hereunder;
+
+(b) in connection with a Change of Control, subject to the following:
+
+(i) the acquiring entity assumes all obligations in writing;
+
+(ii) notice is delivered not less than 30 days prior to closing; and
+
+(iii) no Event of Default is then continuing.
+
+12.5 Governing Law. This Agreement is governed by the laws of the State of
+Delaware.
+
+12.6 Notices. All notices shall be in writing and delivered to the addresses
+set forth on the signature page.

@@ -1,0 +1,44 @@
+[package]
+name = "lawsearch"
+description = "Lexical retrieval over the legal document tree for LawOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lawdoc = { path = "../lawdoc" }
+sha2.workspace = true
+thiserror.workspace = true
+# NFC normalization. The plan called for zero runtime dependencies beyond
+# `lawdoc`, and this is the one deliberate exception: Unit 2 established that a
+# query and a document can differ only by Unicode composition, and matching
+# through that needs the Unicode tables. `lawtoken` gets NFC for free from the
+# `tokenizers` normalizer; this crate must not depend on a tokenizer.
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+# Differential oracle only, never on the production path. Unit 4's lesson: a
+# parity harness finds nothing until it is pointed at an implementation that
+# shares no code with the thing under test.
+tantivy = "0.26"
+
+# Mirrors the workspace table rather than inheriting it, so that two casting
+# lints can be relaxed for scoring code. BM25 is approximate arithmetic by
+# construction: relevance is computed in `f64` and reported as `f32`, and node
+# counts are converted to floats to divide by them. Writing every one of those
+# as a checked conversion would obscure the formula without making any
+# reachable value more correct — a document cannot have 2^53 nodes.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+unwrap_used = "deny"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
