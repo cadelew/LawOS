@@ -18,11 +18,12 @@ use laweval::baseline::{ChunkOptions, chunk};
 use laweval::corpus::Corpus;
 use laweval::metrics::Report;
 use laweval::{CacheState, Span, StageTimings};
-use lawevidence::{AnswerOptions, CompileOptions};
+use lawevidence::schema::STRUCTURED_ANSWER_SYSTEM;
+use lawevidence::{AnswerOptions, CompileOptions, CoverageMode};
 use lawos_protocol::{
-    AdapterHandle, AdapterRequest, CapabilityHandle, ClientMessage, ClientRequest, EvidenceItem,
-    ExecutionIntent, ModelHandle, PROTOCOL_VERSION, ServerEvent, ServerMessage, Workflow,
-    read_frame, write_frame,
+    AdapterHandle, AdapterRequest, CapabilityHandle, ClientMessage, ClientMetrics, ClientRequest,
+    EvidenceContext, EvidenceCoverage, EvidenceItem, ExecutionIntent, JobMetrics, ModelHandle,
+    PROTOCOL_VERSION, ServerEvent, ServerMessage, Workflow, read_frame, write_frame,
 };
 use lawprompt::PromptCompiler;
 use lawsearch::Index;
@@ -229,31 +230,40 @@ fn ask(
     socket: &PathBuf,
     intent: ExecutionIntent,
 ) -> Result<()> {
+    let ask_started = Instant::now();
+    let load_started = Instant::now();
     let raw =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let document_load = load_started.elapsed();
+    let prepare_started = Instant::now();
     let cleaned = lawdoc::clean(&raw, &CleanOptions::default());
     let document = lawdoc::parse_cleaned(&cleaned);
     let graph = LegalGraph::build(&document);
     let analyze_options = AnalyzeOptions::default();
     let index = Index::build(&document, &analyze_options);
     let compiler = compiler()?;
+    let document_prepare = prepare_started.elapsed();
 
-    let started = Instant::now();
+    let answer_options = AnswerOptions {
+        compile: CompileOptions {
+            system: STRUCTURED_ANSWER_SYSTEM.to_owned(),
+            ..CompileOptions::default()
+        },
+        ..AnswerOptions::default()
+    };
     let answered = lawevidence::answer(
         &document,
         &graph,
         &index,
         question,
         &compiler,
-        &AnswerOptions::default(),
+        &answer_options,
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let elapsed = started.elapsed();
 
     println!("plan:     {:?}", answered.plan);
     println!("coverage: {:?}", answered.package.coverage);
     println!("prefill:  {} tokens", answered.package.token_count);
-    println!("elapsed:  {:.1} ms", elapsed.as_secs_f64() * 1000.0);
     if answered.package.requires_review() {
         println!("REVIEW REQUIRED: {:?}", answered.package.unqualified);
     }
@@ -275,10 +285,36 @@ fn ask(
                 raw_start,
                 raw_end,
                 text: node.text.clone(),
+                prompt_text: Some(compiler.reserved().escape(&node.text).0),
             })
         })
         .collect();
-    submit_and_stream(socket, question, answered.prompt.ids, evidence, intent)
+    let evidence_context = EvidenceContext {
+        coverage: match answered.package.coverage {
+            CoverageMode::Focused => EvidenceCoverage::Focused,
+            CoverageMode::Exhaustive => EvidenceCoverage::Exhaustive,
+            CoverageMode::InsufficientCoverage => EvidenceCoverage::Insufficient,
+        },
+        requires_review: answered.package.requires_review(),
+    };
+    let client_metrics = ClientMetrics {
+        document_load_micros: Some(duration_micros(document_load)),
+        document_prepare_micros: Some(duration_micros(document_prepare)),
+        route_micros: Some(duration_micros(answered.timings.route)),
+        retrieval_micros: Some(duration_micros(answered.timings.retrieval)),
+        expansion_micros: Some(duration_micros(answered.timings.expansion)),
+        prompt_compilation_micros: Some(duration_micros(answered.timings.compilation)),
+        total_before_submit_micros: Some(duration_micros(ask_started.elapsed())),
+    };
+    submit_and_stream(
+        socket,
+        question,
+        answered.prompt.ids,
+        evidence,
+        evidence_context,
+        client_metrics,
+        intent,
+    )
 }
 
 fn submit_and_stream(
@@ -286,6 +322,8 @@ fn submit_and_stream(
     question: &str,
     prompt_ids: Vec<u32>,
     evidence: Vec<EvidenceItem>,
+    evidence_context: EvidenceContext,
+    client_metrics: ClientMetrics,
     intent: ExecutionIntent,
 ) -> Result<()> {
     let mut stream = UnixStream::connect(socket)
@@ -296,6 +334,8 @@ fn submit_and_stream(
             question: question.to_owned(),
             prompt_ids,
             evidence,
+            evidence_context,
+            client_metrics: Box::new(client_metrics),
             intent,
         }),
     )?;
@@ -334,8 +374,12 @@ fn submit_and_stream(
                     println!("state:    {to:?}");
                 }
             }
-            ServerEvent::Evidence { items, .. } => {
+            ServerEvent::Evidence { items, context, .. } => {
                 println!("\nevidence:");
+                println!(
+                    "  coverage={:?} requires_review={}",
+                    context.coverage, context.requires_review
+                );
                 for item in items {
                     let heading = item.heading.as_deref().unwrap_or("");
                     println!(
@@ -354,14 +398,24 @@ fn submit_and_stream(
                 print!("{text}");
                 std::io::stdout().flush()?;
             }
-            ServerEvent::Completion { state, error, .. } => {
+            ServerEvent::Completion {
+                state,
+                error,
+                answer,
+                metrics,
+                ..
+            } => {
                 if answer_started {
                     println!();
                 }
                 println!("state:    {state:?}");
                 if let Some(error) = error {
-                    anyhow::bail!("worker failed: {error}");
+                    anyhow::bail!("job failed: {error}");
                 }
+                if let Some(answer) = answer {
+                    print_answer_result(answer);
+                }
+                print_job_metrics(&metrics);
                 return Ok(());
             }
             ServerEvent::Error { message, .. } => anyhow::bail!("lawosd: {message}"),
@@ -370,6 +424,56 @@ fn submit_and_stream(
             }
         }
     }
+}
+
+fn print_answer_result(answer: lawos_protocol::AnswerResult) {
+    println!("result:   {:?}", answer.answer.status);
+    println!("finish:   {:?}", answer.finish_reason);
+    for citation in answer.verification {
+        println!(
+            "citation: {} {:?}",
+            citation.citation.section, citation.verdict
+        );
+    }
+}
+
+fn print_job_metrics(metrics: &JobMetrics) {
+    println!("\nmetrics:");
+    print_micros("document load", metrics.client.document_load_micros);
+    print_micros("document prep", metrics.client.document_prepare_micros);
+    print_micros("routing", metrics.client.route_micros);
+    print_micros("retrieval", metrics.client.retrieval_micros);
+    print_micros("graph expansion", metrics.client.expansion_micros);
+    print_micros(
+        "prompt compilation",
+        metrics.client.prompt_compilation_micros,
+    );
+    print_micros("queue wait", metrics.queue_wait_micros);
+    print_micros("model load", metrics.inference.model_load_micros);
+    print_micros("prefill", metrics.inference.prefill_micros);
+    print_micros("TTFT", metrics.daemon_ttft_micros);
+    print_micros("decode", metrics.inference.decode_micros);
+    print_micros("verification", metrics.verification_micros);
+    print_micros("daemon total", metrics.daemon_total_micros);
+    print_micros("pipeline total", metrics.pipeline_total_micros);
+    if let Some(rate) = metrics.inference.decode_tokens_per_second() {
+        println!("  {:<20} {:>10.1} tok/s", "decode speed", rate);
+    }
+    if let Some(bytes) = metrics.inference.resident_memory_bytes {
+        println!("  {:<20} {:>10} MiB", "resident memory", bytes / 1_048_576);
+    }
+}
+
+fn print_micros(label: &str, micros: Option<u64>) {
+    if let Some(micros) = micros {
+        let whole_millis = micros / 1_000;
+        let tenths = (micros % 1_000) / 100;
+        println!("  {label:<20} {whole_millis:>8}.{tenths} ms");
+    }
+}
+
+fn duration_micros(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 fn cancel(job_id: u64, socket: &PathBuf) -> Result<()> {

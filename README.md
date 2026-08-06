@@ -11,7 +11,8 @@ The first mock request lifecycle is end to end. `lawos ask` compiles an
 addressable, token-budgeted evidence package and canonical prompt IDs, submits a
 job to `lawosd`, then receives evidence, deterministic mock tokens, and a
 terminal completion. The daemon owns queueing, cancellation, worker failures,
-and an append-only lifecycle audit.
+and durable job state plus an append-only audit in SQLite/WAL. Queued work is
+replayed after restart; orphaned running work is failed explicitly.
 
 The current measurement does **not** yet clear the phase gate: against a
 budget-matched fixed-chunk baseline over 526 CUAD questions, complete-evidence
@@ -43,9 +44,8 @@ docs/
 ```
 
 Only create a new crate when it establishes a real compilation or dependency
-boundary. Proposed future areas such as protocol, persistence, and native
-workers should not become crates until their interfaces are exercised by working
-code.
+boundary. Proposed future areas should not become crates until their interfaces
+are exercised by working code.
 
 ## Development commands
 
@@ -68,7 +68,7 @@ than vendored:
 ```sh
 ./.venv/bin/python scripts/prep-cuad.py --limit 60
 
-cargo run -p lawosd
+cargo run -p lawosd -- --state-db /tmp/lawos-state.sqlite3
 
 cargo run -p lawos-cli -- ask \
   --doc artifacts/corpus/extracted/armstrong-ip.txt \
@@ -79,6 +79,27 @@ cargo run -p lawos-cli -- cancel --job 1
 
 cargo run --release -p lawos-cli -- eval --limit 40
 ```
+
+The mock remains the default. To exercise the same lifecycle with the small
+real-model test artifact, fetch it with `scripts/fetch-model.sh` and mount it
+explicitly:
+
+```sh
+cargo run -p lawosd -- \
+  --backend lawrt-mac \
+  --registry config/lawos-runtime.qwen3-0.6b-q8_0.json \
+  --model artifacts/models/qwen3-0.6b.gguf \
+  --tokenizer artifacts/tokenizer/qwen3-8b/tokenizer.json \
+  --model-handle model/qwen3-0.6b-q8_0@9465e63a22ad \
+  --state-db /tmp/lawos-real-state.sqlite3
+```
+
+`lawos ask` uses the same request path for either backend: registry policy
+selects the mounted model, the daemon emits evidence before provisional model
+tokens, then parses the strict structured-answer JSON and verifies every
+citation before committing `Completed`. Malformed output, unsupported citations,
+unsafe absence claims, and token-limit truncation terminate as audited failures;
+`insufficient_evidence` is a valid completed answer.
 
 `eval` also prints the measured prefill distribution and the operating points to
 pass to the runtime profiler's `--prompt-lengths`. Its defaults are round numbers

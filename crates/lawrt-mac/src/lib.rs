@@ -25,7 +25,7 @@
 
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use llama_cpp_2::TokenToStringError;
@@ -57,6 +57,19 @@ pub struct Generation {
     pub finish: FinishReason,
     /// Prompt length as the worker received it.
     pub prompt_tokens: usize,
+    /// Wall-clock timings for this generation.
+    pub timings: GenerationTimings,
+}
+
+/// Runtime timings captured on the real streaming generation path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerationTimings {
+    /// Prompt evaluation duration.
+    pub prefill: Duration,
+    /// Worker invocation to the first emitted token.
+    pub time_to_first_token: Option<Duration>,
+    /// Sampling and token-by-token decode after prompt evaluation.
+    pub decode: Duration,
 }
 
 /// Why generation stopped.
@@ -70,6 +83,8 @@ pub enum FinishReason {
     EndOfGeneration,
     /// The caller's token budget was reached.
     MaxTokens,
+    /// The caller cooperatively cancelled generation.
+    Cancelled,
 }
 
 /// Generation settings.
@@ -193,6 +208,41 @@ impl Default for GenerateOptions {
             context_size: 4096,
             seed: None,
         }
+    }
+}
+
+fn validate_generation_request(
+    prompt_ids: &[u32],
+    options: &GenerateOptions,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!prompt_ids.is_empty(), "prompt must not be empty");
+    anyhow::ensure!(
+        prompt_ids.len() < options.context_size as usize,
+        "prompt of {} tokens does not fit a context of {}",
+        prompt_ids.len(),
+        options.context_size
+    );
+    let required_context = prompt_ids
+        .len()
+        .checked_add(options.max_tokens)
+        .context("prompt and generation length overflow")?;
+    anyhow::ensure!(
+        required_context <= options.context_size as usize,
+        "prompt plus generation requires {required_context} positions but context_size is {}",
+        options.context_size
+    );
+    Ok(())
+}
+
+fn cancelled_generation(prompt_tokens: usize, prefill: Duration) -> Generation {
+    Generation {
+        ids: Vec::new(),
+        finish: FinishReason::Cancelled,
+        prompt_tokens,
+        timings: GenerationTimings {
+            prefill,
+            ..GenerationTimings::default()
+        },
     }
 }
 
@@ -422,27 +472,48 @@ impl MacWorker {
         prompt_ids: &[u32],
         options: &GenerateOptions,
     ) -> anyhow::Result<Generation> {
-        anyhow::ensure!(!prompt_ids.is_empty(), "prompt must not be empty");
-        anyhow::ensure!(
-            prompt_ids.len() < options.context_size as usize,
-            "prompt of {} tokens does not fit a context of {}",
-            prompt_ids.len(),
-            options.context_size
-        );
+        self.generate_streaming(prompt_ids, options, || false, |_id, _bytes| Ok(()))
+    }
 
+    /// Generate from canonical token IDs while exposing each sampled token.
+    ///
+    /// `emit` receives the canonical token ID and the exact byte piece produced
+    /// by llama.cpp. The byte piece may end part-way through a UTF-8 scalar, so
+    /// callers must decode the stream incrementally rather than converting each
+    /// token independently. Cancellation is checked before prefill, after
+    /// prefill, and around every decode step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request is invalid, llama.cpp fails, a token
+    /// cannot be rendered, or the emission callback rejects a token.
+    pub fn generate_streaming<C, E>(
+        &self,
+        prompt_ids: &[u32],
+        options: &GenerateOptions,
+        mut is_cancelled: C,
+        mut emit: E,
+    ) -> anyhow::Result<Generation>
+    where
+        C: FnMut() -> bool,
+        E: FnMut(u32, &[u8]) -> anyhow::Result<()>,
+    {
+        let generation_started = Instant::now();
+        validate_generation_request(prompt_ids, options)?;
+        if is_cancelled() {
+            return Ok(cancelled_generation(prompt_ids.len(), Duration::ZERO));
+        }
         let context_params =
             LlamaContextParams::default().with_n_ctx(NonZeroU32::new(options.context_size));
         let mut context = self
             .model
             .new_context(&self.backend, context_params)
             .context("creating llama.cpp context")?;
-
         let tokens: Vec<LlamaToken> = prompt_ids
             .iter()
             .map(|&id| i32::try_from(id).map(LlamaToken))
             .collect::<Result<_, _>>()
             .context("prompt contains a token id out of range")?;
-
         let mut batch = LlamaBatch::new(options.context_size as usize, 1);
         let last_index = tokens.len() - 1;
         for (position, token) in tokens.iter().enumerate() {
@@ -458,9 +529,19 @@ impl MacWorker {
                 )
                 .map_err(|e| anyhow::anyhow!("building prompt batch: {e}"))?;
         }
+        let prefill_started = Instant::now();
         context
             .decode(&mut batch)
             .map_err(|e| anyhow::anyhow!("prefill failed: {e}"))?;
+        // Metal execution is asynchronous. Reading the requested final logits
+        // synchronizes the prompt graph so prefill records completed work, not
+        // only command submission.
+        let _ = context.get_logits().first();
+        let prefill = prefill_started.elapsed();
+
+        if is_cancelled() {
+            return Ok(cancelled_generation(prompt_ids.len(), prefill));
+        }
 
         let mut sampler = match options.seed {
             Some(seed) => LlamaSampler::chain_simple([LlamaSampler::dist(seed)]),
@@ -470,8 +551,14 @@ impl MacWorker {
         let mut ids = Vec::new();
         let mut finish = FinishReason::MaxTokens;
         let mut position = i32::try_from(tokens.len())?;
+        let decode_started = Instant::now();
+        let mut time_to_first_token = None;
 
         while ids.len() < options.max_tokens {
+            if is_cancelled() {
+                finish = FinishReason::Cancelled;
+                break;
+            }
             let token = sampler.sample(&context, batch.n_tokens() - 1);
             sampler.accept(token);
 
@@ -481,7 +568,18 @@ impl MacWorker {
                 finish = FinishReason::EndOfGeneration;
                 break;
             }
-            ids.push(u32::try_from(token.0).unwrap_or_default());
+            let id = u32::try_from(token.0).context("generated token id out of range")?;
+            let bytes = self
+                .token_bytes(token)
+                .map_err(|error| anyhow::anyhow!("rendering generated token {id}: {error}"))?;
+            ids.push(id);
+            emit(id, &bytes)?;
+            time_to_first_token.get_or_insert_with(|| generation_started.elapsed());
+
+            if is_cancelled() {
+                finish = FinishReason::Cancelled;
+                break;
+            }
 
             batch.clear();
             batch
@@ -494,10 +592,20 @@ impl MacWorker {
                 .map_err(|e| anyhow::anyhow!("decode failed: {e}"))?;
         }
 
+        // The next sampling step normally synchronizes the previous decode,
+        // but the final iteration has no successor when the token cap wins.
+        // Synchronize here so decode duration always includes the last graph.
+        let _ = context.get_logits().first();
+
         Ok(Generation {
             ids,
             finish,
             prompt_tokens: prompt_ids.len(),
+            timings: GenerationTimings {
+                prefill,
+                time_to_first_token,
+                decode: decode_started.elapsed(),
+            },
         })
     }
 }

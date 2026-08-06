@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "handle": "model/qwen3-0.6b-q8_0@9465e63a22ad",
+      "model_id": "Qwen/Qwen3-0.6B-GGUF:Qwen3-0.6B-Q8_0.gguf",
+      "revision": "sha256:9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+      "priority": 0,
+      "workflows": ["contract_qa"]
+    }
+  ],
+  "adapters": [],
+  "capabilities": [
+    {
+      "handle": "local-contract-reader",
+      "allowed_models": ["model/qwen3-0.6b-q8_0@9465e63a22ad"],
+      "allowed_adapters": []
+    }
+  ]
+}

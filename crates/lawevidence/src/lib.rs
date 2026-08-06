@@ -30,7 +30,9 @@ pub use compile::{CompileOptions, CoverageMode, EvidencePackage, OmissionReason,
 pub use coverage::{CoverageCertificate, SkipReason};
 pub use expand::{ExpansionLimits, GraphPath, Reached, expand};
 pub use route::{QueryPlan, route};
-pub use verify::{Claim, Verdict, verify};
+pub use verify::{Claim, ExcerptVerdict, Verdict, verify, verify_excerpts};
+
+use std::time::{Duration, Instant};
 
 use lawdoc::{LawDocument, LegalGraph, NodeId};
 use lawprompt::{CompileError, CompiledPrompt, PromptCompiler};
@@ -48,6 +50,21 @@ pub struct Answered {
     pub package: EvidencePackage,
     /// Exact prompt bytes and canonical token IDs authorized for the worker.
     pub prompt: CompiledPrompt,
+    /// Wall-clock stage timings measured by the retrieval pipeline.
+    pub timings: AnswerTimings,
+}
+
+/// Stage timings for one evidence and prompt compilation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnswerTimings {
+    /// Question routing duration.
+    pub route: Duration,
+    /// Candidate lookup duration.
+    pub retrieval: Duration,
+    /// Evidence graph traversal duration.
+    pub expansion: Duration,
+    /// Package measurement and final prompt compilation duration.
+    pub compilation: Duration,
 }
 
 /// Everything [`answer`] needs beyond the document itself.
@@ -141,8 +158,11 @@ pub fn answer(
 ) -> Result<Answered, CompileError> {
     let analyze_options = &options.analyze;
     let limits = &options.limits;
+    let route_started = Instant::now();
     let plan = route(question, document, analyze_options);
+    let route_time = route_started.elapsed();
 
+    let retrieval_started = Instant::now();
     let seeds: Vec<NodeId> = match &plan {
         QueryPlan::DirectAddress { written } => document
             .by_address(written)
@@ -171,8 +191,12 @@ pub fn answer(
             .map(|node| node.id)
             .collect(),
     };
+    let retrieval_time = retrieval_started.elapsed();
 
+    let expansion_started = Instant::now();
     let reached = expand(document, graph, &seeds, limits);
+    let expansion_time = expansion_started.elapsed();
+    let compilation_started = Instant::now();
     let mut package = compile::compile(
         document,
         graph,
@@ -198,11 +222,18 @@ pub fn answer(
         question,
         &options.compile,
     ))?;
+    let compilation_time = compilation_started.elapsed();
 
     Ok(Answered {
         plan,
         seeds,
         package,
         prompt,
+        timings: AnswerTimings {
+            route: route_time,
+            retrieval: retrieval_time,
+            expansion: expansion_time,
+            compilation: compilation_time,
+        },
     })
 }

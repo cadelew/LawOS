@@ -35,6 +35,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::verify::Claim;
 
+/// System instruction used by the online answer path and structured SFT data.
+pub const STRUCTURED_ANSWER_SYSTEM: &str = "Answer only from the evidence provided. Return exactly one JSON object and no markdown or commentary. The schema is {\"status\":\"answered|insufficient_evidence|not_present\",\"citations\":[{\"section\":\"exact evidence section\",\"quote\":\"verbatim supporting text\"}]}. Use answered only with at least one citation. Use insufficient_evidence when the evidence does not settle the question. Use not_present only when the evidence explicitly states that coverage is exhaustive.";
+
 /// What an answer asserts about the evidence it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +52,7 @@ pub enum AnswerStatus {
 
 /// One citation: an address that was shown, and text that is in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Citation {
     /// Legal address, as it appears in the evidence frame.
     pub section: String,
@@ -58,6 +62,7 @@ pub struct Citation {
 
 /// A complete structured answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StructuredAnswer {
     /// What this answer asserts.
     pub status: AnswerStatus,
@@ -86,6 +91,12 @@ pub enum SchemaError {
     /// A citation with no address, which cannot be checked against anything.
     #[error("citation {index} has an empty section address")]
     EmptySection {
+        /// Position in the citation list.
+        index: usize,
+    },
+    /// A citation without quoted support cannot establish a claim.
+    #[error("citation {index} has an empty quote")]
+    EmptyQuote {
         /// Position in the citation list.
         index: usize,
     },
@@ -167,6 +178,9 @@ impl StructuredAnswer {
         for (index, citation) in self.citations.iter().enumerate() {
             if citation.section.trim().is_empty() {
                 return Err(SchemaError::EmptySection { index });
+            }
+            if citation.quote.trim().is_empty() {
+                return Err(SchemaError::EmptyQuote { index });
             }
         }
         Ok(())

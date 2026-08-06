@@ -69,6 +69,72 @@ impl Verdict {
     }
 }
 
+/// Verdict produced when only the exact evidence excerpts sent over the daemon
+/// protocol are available, rather than the complete parsed document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExcerptVerdict {
+    /// Exactly one excerpt had the address and contained the quote.
+    Supported {
+        /// Position of the supporting excerpt in the submitted evidence list.
+        evidence_index: usize,
+    },
+    /// No submitted excerpt had the cited address.
+    UnknownSection,
+    /// Multiple excerpts had the address, so resolving it would be ambiguous.
+    AmbiguousSection,
+    /// The address was submitted, but its text did not contain the quote.
+    QuoteNotFound,
+}
+
+impl ExcerptVerdict {
+    /// Whether the citation is supported by exactly one submitted excerpt.
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        matches!(self, Self::Supported { .. })
+    }
+}
+
+/// Check claims against the exact ordered evidence excerpts emitted by a daemon.
+///
+/// Address matching is exact and duplicates are rejected as ambiguous. Quotes
+/// use the same NFC and whitespace-folded comparison as full-document
+/// verification.
+#[must_use]
+pub fn verify_excerpts(
+    excerpts: &[(&str, &str, Option<&str>)],
+    claims: &[Claim],
+) -> Vec<(Claim, ExcerptVerdict)> {
+    claims
+        .iter()
+        .map(|claim| {
+            let matching: Vec<_> = excerpts
+                .iter()
+                .enumerate()
+                .filter(|(_, (address, _, _))| *address == claim.section)
+                .collect();
+            let verdict = match matching.as_slice() {
+                [] => ExcerptVerdict::UnknownSection,
+                [(index, (_, text, prompt_text))] => {
+                    let quote = claim.quote.as_deref().unwrap_or_default();
+                    let quote = comparable(quote);
+                    let source_contains = comparable(text).contains(&quote);
+                    let prompt_contains = prompt_text
+                        .is_some_and(|prompt_text| comparable(prompt_text).contains(&quote));
+                    if !quote.is_empty() && (source_contains || prompt_contains) {
+                        ExcerptVerdict::Supported {
+                            evidence_index: *index,
+                        }
+                    } else {
+                        ExcerptVerdict::QuoteNotFound
+                    }
+                }
+                _ => ExcerptVerdict::AmbiguousSection,
+            };
+            (claim.clone(), verdict)
+        })
+        .collect()
+}
+
 /// Check every claim against the package that was actually sent.
 ///
 /// `prompt` supplies the escape records. The model saw escaped text, so a quote

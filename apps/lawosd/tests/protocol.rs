@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use lawos_protocol::{
-    ClientMessage, ClientRequest, EvidenceItem, ExecutionIntent, ServerEvent, ServerMessage,
-    read_frame, write_frame,
+    ClientMessage, ClientMetrics, ClientRequest, EvidenceContext, EvidenceItem, ExecutionIntent,
+    ServerEvent, ServerMessage, read_frame, write_frame,
 };
 use lawosd::audit::MemoryAuditLog;
 use lawosd::scheduler::{MockWorker, MockWorkerConfig, Scheduler};
@@ -36,7 +36,10 @@ fn submit_over_a_unix_stream_returns_one_ordered_terminal_stream() {
                 raw_start: 10,
                 raw_end: 30,
                 text: "Prior consent is required.".to_owned(),
+                prompt_text: None,
             }],
+            evidence_context: EvidenceContext::default(),
+            client_metrics: Box::new(ClientMetrics::default()),
             intent: ExecutionIntent::local_contract_qa(),
         }),
     )

@@ -369,6 +369,18 @@ fn generates_from_canonical_ids() {
 
         assert_eq!(generation.prompt_tokens, ids.len(), "prompt length changed");
         assert!(!generation.ids.is_empty(), "generated nothing");
+        assert!(
+            !generation.timings.prefill.is_zero(),
+            "real prefill timing was not recorded"
+        );
+        assert!(
+            generation.timings.time_to_first_token.is_some(),
+            "TTFT was not recorded"
+        );
+        assert!(
+            !generation.timings.decode.is_zero(),
+            "real decode timing was not recorded"
+        );
 
         let text = canonical.decode(&generation.ids).unwrap();
         assert!(
@@ -440,6 +452,54 @@ fn finish_reason_distinguishes_truncation_from_completion() {
             .unwrap();
         assert_eq!(truncated.finish, FinishReason::MaxTokens);
         assert_eq!(truncated.ids.len(), 8);
+    });
+}
+
+/// Streaming must expose sampled IDs in order and stop before another decode
+/// once the daemon's cooperative cancellation flag becomes visible.
+#[test]
+fn streaming_generation_observes_cancellation() {
+    with_worker(|worker| {
+        use std::cell::Cell;
+
+        let canonical = canonical();
+        let ids = canonical
+            .encode(
+                "<|im_start|>user\nExplain consideration.<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n\n</think>\n\n",
+            )
+            .unwrap()
+            .ids;
+        let emitted_count = Cell::new(0_usize);
+        let mut emitted_ids = Vec::new();
+        let mut emitted_bytes = Vec::new();
+
+        let generation = worker
+            .generate_streaming(
+                &ids,
+                &GenerateOptions {
+                    max_tokens: 24,
+                    ..GenerateOptions::default()
+                },
+                || emitted_count.get() == 3,
+                |id, bytes| {
+                    emitted_ids.push(id);
+                    emitted_bytes.extend_from_slice(bytes);
+                    emitted_count.set(emitted_count.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(generation.finish, FinishReason::Cancelled);
+        assert_eq!(generation.ids, emitted_ids);
+        assert_eq!(emitted_ids.len(), 3);
+        assert!(!generation.timings.prefill.is_zero());
+        assert!(generation.timings.time_to_first_token.is_some());
+        assert_eq!(
+            String::from_utf8(emitted_bytes).unwrap(),
+            canonical.decode(&emitted_ids).unwrap()
+        );
     });
 }
 

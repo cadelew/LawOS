@@ -98,12 +98,16 @@ pub fn handle_client(mut stream: UnixStream, scheduler: &Scheduler) -> io::Resul
             question,
             prompt_ids,
             evidence,
+            evidence_context,
+            client_metrics,
             intent,
         } => {
             let submission = match scheduler.submit(SubmissionRequest {
                 question,
                 prompt_ids,
                 evidence,
+                evidence_context,
+                client_metrics: *client_metrics,
                 intent,
             }) {
                 Ok(submission) => submission,

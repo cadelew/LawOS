@@ -18,10 +18,13 @@ FIFO macro scheduler ----> append-only audit sink
        |
        v
 InferenceWorker
-  mock first; lawrt-mac next
+  mock or lawrt-mac
        |
        v
-evidence event -> token events -> terminal completion
+evidence event -> provisional token events -> schema + citation verifier
+                                           |
+                                           v
+                              audited terminal completion
 ```
 
 `lawos-core` owns only the deterministic state machine. `lawosd` owns IDs,
@@ -47,8 +50,9 @@ scheduler state lock, so exactly one wins their race and exactly one terminal
 completion is emitted.
 
 Every accepted transition is written to the audit sink before the new state is
-made visible. Job creation is also recorded with no prior state. The initial
-file sink is append-only JSON Lines and flushes each record.
+made visible. Job creation is also recorded with no prior state. The daemon's
+authoritative sink is a SQLite/WAL journal that commits each job-state update and
+its audit event in one transaction.
 
 ## Delivery sequence
 
@@ -63,40 +67,58 @@ file sink is append-only JSON Lines and flushes each record.
 - Append-only transition audit.
 - CLI submission plus a separate `lawos cancel` operation.
 
-The first wire encoding is length-prefixed JSON. Framing and domain types are
+The current wire encoding is length-prefixed JSON. Framing and domain types are
 isolated in `lawos-protocol`; replace the encoding with the technical plan's
 protobuf contract before the full Phase 1 exit gate, without changing scheduler
 or worker APIs.
 
-### 2. Durable control plane — next
+### 2. Durable control plane — in progress
 
-- Move job state and audit sequencing to SQLite/WAL.
-- Recover terminal jobs and fail or reconcile orphaned `Running` jobs on daemon
-  restart.
-- Add idempotency keys, bounded queue/backpressure, deadlines, and authorization.
-- Add daemon shutdown and worker-crash supervision tests.
-- Promote the length-prefixed payload from JSON to protobuf.
+- [x] Move job state and audit sequencing to SQLite/WAL.
+- [x] Continue job IDs and audit sequences across daemon generations.
+- [x] Replay queued jobs from the exact authorized request after restart.
+- [x] Fail orphaned `Running` jobs explicitly during restart reconciliation.
+- [ ] Make idempotency keys and request admission durable.
+- [ ] Add bounded queue/backpressure, deadlines, and authorization expiry.
+- [ ] Add daemon shutdown and forced worker-process crash supervision tests.
+- [ ] Promote the length-prefixed payload from JSON to protobuf.
 
-### 3. `lawrt-mac` adapter
+### 3. `lawrt-mac` adapter — in progress
 
-- Implement the scheduler's worker contract around the existing `MacWorker`.
-- Pass the submitted canonical prompt IDs unchanged.
-- Stream generated token IDs through the canonical incremental decoder.
-- Negotiate model identity, context capacity, cancellation, and capabilities at
-  startup.
-- Keep model loading outside per-job execution and report load failures as
-  explicit capability or worker failures.
+- [x] Implement the scheduler's worker contract around the existing `MacWorker`.
+- [x] Pass the submitted canonical prompt IDs unchanged.
+- [x] Stream generated token bytes safely across UTF-8 token boundaries and
+  verify the final text with the canonical tokenizer.
+- [x] Keep model loading outside per-job execution and expose backend selection
+  explicitly at daemon startup.
+- [ ] Negotiate model identity, context capacity, cancellation, and capabilities
+  at startup.
+- [ ] Report model load failures as durable explicit capability or worker failures
+  instead of failing daemon startup.
+- [x] Capture synchronized prefill, TTFT, decode, token counts, model-load time,
+  and process resident-memory telemetry on real requests.
 
-### 4. Structured cited answers
+### 4. Structured cited answers — initial path complete
 
-- Define a versioned answer schema containing claims, source addresses, source
-  spans, and finish reason.
-- Stream provisional text while accumulating the structured result.
-- Run `lawevidence::verify` before committing a successful answer.
-- Complete as `Failed` or `requires_review` when citations cannot be resolved;
-  never silently promote unverified prose.
+- [x] Require the existing strict JSON answer schema in the online prompt.
+- [x] Stream provisional text while accumulating the exact generated result.
+- [x] Verify every citation against the exact ordered evidence event, including
+  the escaped evidence representation the model actually saw.
+- [x] Reject empty quotes, unknown addresses, duplicate ambiguous addresses,
+  changed quotations, unknown JSON fields, and token-limit truncation.
+- [x] License `not_present` only under exhaustive, review-free coverage; retain
+  `insufficient_evidence` as a successful structured outcome.
+- [x] Carry the verified answer, per-citation verdicts, and finish reason in the
+  versioned protocol and persist generation text, parsing, verdicts, and
+  rejection in the SQLite terminal transition. Structured results arrived in
+  v3; the current v4 contract adds terminal metrics.
+- [ ] Add source-span identifiers to citation results so clients can navigate
+  directly to the supporting raw document range.
+- [ ] Move prompt compilation into the daemon trust boundary so evidence,
+  rendered prompt bytes, and canonical IDs cannot be supplied inconsistently by
+  a custom local client.
 
-### 5. Measurements
+### 5. Measurements — baseline complete
 
 Record timestamps and counters at the component that owns them, then join them
 by job ID in the terminal audit record:
@@ -111,8 +133,17 @@ by job ID in the terminal audit record:
 | Decode speed | worker token count divided by decode wall time |
 | Peak/resident memory | worker supervisor/platform telemetry |
 | Verification | answer verifier |
-| Total latency | client submit to terminal completion, plus retrieval when reported |
+| Total latency | daemon acceptance to terminal completion, plus pre-submit work when reported |
 
-Use a monotonic clock for durations and wall time only for durable audit
-timestamps. Store raw timestamps/counters as well as derived rates so reports can
-be recomputed after metric definitions evolve.
+Protocol v4 carries integer microsecond durations and raw token/memory counters;
+derived decode speed is computed by clients. Optional fields distinguish an
+unavailable measurement from zero work. Queued and running cancellations persist
+the measurements known at the winning terminal transition, while fields owned by
+the still-returning worker remain absent. Recovered jobs omit process-local queue
+and total durations rather than combining clocks from separate daemon generations.
+
+All terminal metrics are stored atomically with their transition in the
+SQLite/WAL journal. Durations use monotonic clocks; wall time is used only for
+durable audit timestamps. The Metal path explicitly synchronizes requested
+logits at prefill and final-decode boundaries so GPU command submission latency
+is not mistaken for completed inference work.
