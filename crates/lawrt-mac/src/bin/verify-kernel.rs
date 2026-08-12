@@ -64,6 +64,7 @@ fn main() -> anyhow::Result<()> {
             max_tokens: args.max_tokens,
             context_size,
             seed: None,
+            ..GenerateOptions::default()
         },
     )?;
     let generated_text = worker.detokenize_native(&generated.ids)?;

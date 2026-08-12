@@ -323,6 +323,7 @@ fn verify_variants(worker: &MacWorker, max_tokens: usize) -> anyhow::Result<Veri
         max_tokens,
         context_size: u32::try_from(required.next_multiple_of(256))?,
         seed: None,
+        ..GenerateOptions::default()
     };
 
     set_variant(VariantKind::Baseline);
