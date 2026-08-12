@@ -47,7 +47,6 @@ fn parse(raw: &str) -> LawDocument {
 /// near the start of the document, and — the strongest — the same address
 /// appearing again later with substantive text.
 #[test]
-#[ignore = "future: detect and drop a table of contents before building the tree"]
 fn a_table_of_contents_does_not_become_sections() {
     let source = "\
 DISTRIBUTION AGREEMENT

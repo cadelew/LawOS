@@ -293,6 +293,16 @@ fn qualifier_edges(document: &LawDocument, node: NodeId, edges: &mut Vec<Edge>) 
         .collect::<String>()
         .to_lowercase();
 
+    // This conventional phrase makes the current provision subject to the
+    // agreement as a whole; it does not make the preceding sibling a qualifier.
+    // Treating it as a local edge poisons self-contained assignment clauses
+    // such as "Except as expressly set forth ... neither party may assign ...
+    // Notwithstanding the foregoing ..." even when the complete clause is in
+    // evidence.
+    if opening.contains("except as expressly set forth in this agreement") {
+        return;
+    }
+
     let Some(&(_, kind, rule)) = QUALIFIERS
         .iter()
         .find(|(phrase, _, _)| opening.contains(phrase))

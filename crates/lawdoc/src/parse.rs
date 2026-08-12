@@ -63,8 +63,21 @@ pub fn parse(raw: &str, options: &ParseOptions) -> LawDocument {
 /// Parse already-cleaned text. Exposed so cleaning can be inspected separately.
 #[must_use]
 pub fn parse_cleaned(cleaned: &CleanedText) -> LawDocument {
-    let lines: Vec<(usize, &str)> = lines_with_offsets(&cleaned.text).collect();
-    let classified: Vec<LineKind> = lines.iter().map(|(_, line)| classify(line)).collect();
+    let physical: Vec<(usize, &str)> = lines_with_offsets(&cleaned.text).collect();
+    let ignored = table_of_contents_lines(&physical);
+    let mut lines = Vec::new();
+    let mut classified = Vec::new();
+    for (index, &(offset, line)) in physical.iter().enumerate() {
+        if ignored[index] {
+            lines.push((offset, line));
+            classified.push(LineKind::Blank);
+            continue;
+        }
+        for (segment_offset, segment) in split_inline_sections(offset, line) {
+            lines.push((segment_offset, segment));
+            classified.push(classify(segment));
+        }
+    }
 
     let mut builder = TreeBuilder::new();
     let mut index = 0usize;
@@ -136,6 +149,148 @@ pub fn parse_cleaned(cleaned: &CleanedText) -> LawDocument {
     }
 
     LawDocument::new(builder.finish())
+}
+
+/// Lines belonging to an explicit table of contents.
+///
+/// Contents entries are structural lookalikes followed by a bare page locator.
+/// Treating them as provisions lets the first, content-free occurrence of an
+/// address shadow the operative provision later in the document. Detection is
+/// deliberately gated by an explicit marker and stops at the first substantive
+/// non-entry line.
+fn table_of_contents_lines(lines: &[(usize, &str)]) -> Vec<bool> {
+    let mut ignored = vec![false; lines.len()];
+    let Some(marker) = lines.iter().position(|(_, line)| {
+        let upper = line.trim().to_ascii_uppercase();
+        matches!(upper.as_str(), "TABLE OF CONTENTS" | "CONTENTS")
+            || upper.starts_with("TABLE OF CONTENTS ")
+    }) else {
+        return ignored;
+    };
+    // A late schedule titled "Contents" is not the front-matter table of
+    // contents. The first quarter is generous enough for long cover pages.
+    if marker > lines.len().div_ceil(4).max(20) {
+        return ignored;
+    }
+
+    ignored[marker] = true;
+    let mut saw_entry = false;
+    for index in marker + 1..lines.len() {
+        let line = lines[index].1.trim();
+        if line.is_empty() {
+            ignored[index] = true;
+            continue;
+        }
+        if is_bare_page_locator(line) {
+            ignored[index] = true;
+            continue;
+        }
+        if looks_like_contents_entry(line) {
+            ignored[index] = true;
+            saw_entry = true;
+            continue;
+        }
+        if saw_entry {
+            break;
+        }
+        // Permit a short column heading such as "Section Page" immediately
+        // after the marker, but do not consume arbitrary front matter.
+        if line.split_whitespace().count() <= 3 && line.to_ascii_lowercase().contains("page") {
+            ignored[index] = true;
+            continue;
+        }
+        break;
+    }
+    ignored
+}
+
+fn looks_like_contents_entry(line: &str) -> bool {
+    let Some((before_page, page)) = line.rsplit_once(char::is_whitespace) else {
+        return false;
+    };
+    if !is_bare_page_locator(page) {
+        return false;
+    }
+    let structural = before_page
+        .trim_end_matches(|character: char| character == '.' || character.is_whitespace())
+        .trim();
+    matches!(
+        classify(structural),
+        LineKind::Article { .. } | LineKind::Section { .. }
+    )
+}
+
+fn is_bare_page_locator(text: &str) -> bool {
+    let page = text.trim().trim_matches(['.', '-']);
+    !page.is_empty()
+        && (page.chars().all(|character| character.is_ascii_digit())
+            || (page.len() <= 8
+                && page
+                    .chars()
+                    .all(|character| matches!(character.to_ascii_lowercase(), 'i' | 'v' | 'x'))))
+}
+
+/// Split a PDF-extraction line containing several run-in numbered provisions.
+///
+/// Only nested addresses following sentence punctuation become boundaries.
+/// Those guards reject ordinary numbers, dates, and prose cross-references
+/// while recovering common collapsed shapes such as
+/// `19.3.1 ... 19.3.2 ...`, including when the physical line begins with the
+/// tail of the preceding provision.
+fn split_inline_sections(offset: usize, line: &str) -> Vec<(usize, &str)> {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let mut boundaries = vec![trimmed_start];
+    for (relative, character) in line.char_indices() {
+        if relative <= trimmed_start || !character.is_ascii_digit() {
+            continue;
+        }
+        if !line[..relative]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+        {
+            continue;
+        }
+        let before = line[..relative].trim_end();
+        if !before
+            .chars()
+            .next_back()
+            .is_some_and(|previous| matches!(previous, '.' | ';' | ':'))
+        {
+            continue;
+        }
+        let candidate = &line[relative..];
+        let Some(LineKind::Section { address, .. }) = classify_section(candidate) else {
+            continue;
+        };
+        if address.depth() >= 2 {
+            boundaries.push(relative);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    if boundaries.len() == 1 {
+        return vec![(offset, line)];
+    }
+
+    boundaries
+        .iter()
+        .copied()
+        .zip(
+            boundaries
+                .iter()
+                .copied()
+                .skip(1)
+                .chain(std::iter::once(line.len())),
+        )
+        .filter_map(|(start, end)| {
+            let segment = line[start..end].trim();
+            (!segment.is_empty()).then(|| {
+                let leading = line[start..end].len() - line[start..end].trim_start().len();
+                (offset + start + leading, segment)
+            })
+        })
+        .collect()
 }
 
 /// What a following line contributed to a heading-less section.
@@ -337,7 +492,11 @@ fn classify_section(trimmed: &str) -> Option<LineKind> {
         return None;
     }
 
-    if !explicit && !heading_shape(remainder) {
+    // Deep numbered clauses frequently begin with lowercase operative text:
+    // `19.5.1 you will not ...`. At depth three the numeric path itself is a
+    // strong structural signal; decimal quantities that motivate the ordinary
+    // capitalization guard are overwhelmingly depth two (`1.5 million`).
+    if !explicit && !heading_shape(remainder) && address.depth() < 3 {
         return None;
     }
     if explicit && !remainder.is_empty() && !heading_shape(remainder) {
@@ -403,7 +562,10 @@ fn split_heading_and_body(remainder: &str) -> (Option<String>, Option<String>) {
         }
     }
     // A short line with no body is a standalone heading.
-    if remainder.split_whitespace().count() <= 8 && !remainder.ends_with('.') {
+    if remainder.split_whitespace().count() <= 8
+        && !remainder.ends_with('.')
+        && heading_shape(remainder)
+    {
         return (Some(remainder.trim().to_string()), None);
     }
     (None, Some(remainder.to_string()))

@@ -94,6 +94,74 @@ fn section_body_excludes_the_heading() {
     assert!(!node.text.contains("Governing Law"));
 }
 
+#[test]
+fn collapsed_run_in_sections_become_independent_legal_nodes() {
+    let source = "19.3.1 Divert or attempt to divert any customer. \
+                  19.3.2 Employ or seek to employ any person employed by us. \
+                  19.3.3 Own or operate a Competitive Business.";
+    let parsed = doc(source);
+    let found = addresses(&parsed);
+    assert!(found.contains(&"19.3.1".to_owned()), "got {found:?}");
+
+    assert_eq!(
+        parsed.by_address("19.3.1").unwrap().text,
+        "Divert or attempt to divert any customer."
+    );
+    assert_eq!(
+        parsed.by_address("19.3.2").unwrap().text,
+        "Employ or seek to employ any person employed by us."
+    );
+    assert_eq!(
+        parsed.by_address("19.3.3").unwrap().text,
+        "Own or operate a Competitive Business."
+    );
+}
+
+#[test]
+fn run_in_section_on_a_continuation_line_starts_a_new_chunk() {
+    let source = "1.1 First Clause. The first clause begins here.\n\
+                  Its final sentence is here. 1.2 Second Clause. The second clause is separate.";
+    let parsed = doc(source);
+    assert!(
+        parsed
+            .by_address("1.1")
+            .unwrap()
+            .text
+            .contains("final sentence")
+    );
+    assert_eq!(
+        parsed.by_address("1.2").unwrap().text,
+        "The second clause is separate."
+    );
+}
+
+#[test]
+fn deeply_numbered_lowercase_provisions_are_structural() {
+    let source = "19.5 Post-Term. The following restrictions apply: \
+                  19.5.1 you will not transfer the location; \
+                  19.5.2 you will not solicit customers.";
+    let parsed = doc(source);
+    assert_eq!(
+        parsed.by_address("19.5.1").unwrap().text,
+        "you will not transfer the location;"
+    );
+    assert_eq!(
+        parsed.by_address("19.5.2").unwrap().text,
+        "you will not solicit customers."
+    );
+}
+
+#[test]
+fn numbers_and_cross_references_inside_a_run_in_clause_do_not_split() {
+    let source = "1.1 Effective Date. This Agreement is dated April 2, 2020. \
+                  See Section 19.3.2 for the separate restriction.";
+    let parsed = doc(source);
+    let section = parsed.by_address("1.1").unwrap();
+    assert!(section.text.contains("April 2, 2020"));
+    assert!(section.text.contains("Section 19.3.2"));
+    assert!(parsed.by_address("19.3.2").is_none());
+}
+
 // --- the (i) ambiguity -------------------------------------------------
 
 /// `(i)` opening a new level is roman, not the ninth letter.
