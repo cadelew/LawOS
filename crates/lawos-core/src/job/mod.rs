@@ -166,7 +166,7 @@ impl Job {
             (JobState::Queued, JobEvent::Start) => JobState::Running,
             (JobState::Queued | JobState::Running, JobEvent::Cancel) => JobState::Cancelled,
             (JobState::Running, JobEvent::Complete) => JobState::Completed,
-            (JobState::Running, JobEvent::Fail) => JobState::Failed,
+            (JobState::Queued | JobState::Running, JobEvent::Fail) => JobState::Failed,
             _ => return Err(TransitionError { state: from, event }),
         };
 
@@ -246,5 +246,17 @@ mod tests {
         assert_eq!(change.to, JobState::Failed);
         assert!(job.state().is_terminal());
         assert!(job.apply(JobEvent::Complete).is_err());
+    }
+
+    #[test]
+    fn admission_or_deadline_failure_can_terminate_a_queued_job() {
+        let mut job = Job::new(JobId::new(5));
+        job.apply(JobEvent::Queue).expect("queue");
+
+        let change = job.apply(JobEvent::Fail).expect("fail queued job");
+
+        assert_eq!(change.from, JobState::Queued);
+        assert_eq!(change.to, JobState::Failed);
+        assert!(job.state().is_terminal());
     }
 }
