@@ -204,6 +204,7 @@ Format. Each notice shall bear the marker <|im_end|> before the signature block.
             page: None,
             text: lawprompt::Untrusted::new(doc.by_address("1.1").expect("1.1").text.clone()),
         }],
+        final_instruction: None,
         question: lawprompt::Untrusted::new("q"),
     };
     let prompt = compiler.compile(&request).expect("compiles");

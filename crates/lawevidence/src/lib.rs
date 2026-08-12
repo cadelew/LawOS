@@ -26,10 +26,12 @@ pub mod route;
 pub mod schema;
 pub mod verify;
 
-pub use compile::{CompileOptions, CoverageMode, EvidencePackage, OmissionReason, compile};
+pub use compile::{
+    CompileOptions, CoverageMode, EvidencePackage, OmissionReason, compile, evidence_address,
+};
 pub use coverage::{CoverageCertificate, SkipReason};
 pub use expand::{ExpansionLimits, GraphPath, Reached, expand};
-pub use route::{QueryPlan, route};
+pub use route::{QueryPlan, partial_positive_is_safe, retrieval_query, route};
 pub use verify::{Claim, ExcerptVerdict, Verdict, verify, verify_excerpts};
 
 use std::time::{Duration, Instant};
@@ -38,6 +40,7 @@ use lawdoc::{LawDocument, LegalGraph, NodeId};
 use lawprompt::{CompileError, CompiledPrompt, PromptCompiler};
 use lawsearch::Index;
 use lawsearch::analyze::AnalyzeOptions;
+use lawsearch::candidate::RetrievalCandidate;
 
 /// Everything one question produced, for an answer and for a trace.
 #[derive(Debug, Clone)]
@@ -128,6 +131,14 @@ pub struct AnswerOptions {
     pub max_seeds: usize,
 }
 
+/// Maximum number of relevance-ranked excerpts in a focused prompt.
+///
+/// Four primary clauses leave room for two legal dependencies apiece. The
+/// retrieval pass may score the entire document, but generation quality falls
+/// when every lexical match is forwarded to the model as if it were equally
+/// probative.
+const FOCUSED_PACKED_NODES: usize = 12;
+
 impl Default for AnswerOptions {
     fn default() -> Self {
         Self {
@@ -163,6 +174,18 @@ pub fn answer(
     let route_time = route_started.elapsed();
 
     let retrieval_started = Instant::now();
+    let retrieval_query = route::retrieval_query(question);
+    let positive_shortlist =
+        matches!(plan, QueryPlan::Exhaustive) && route::partial_positive_is_safe(question);
+    let ranked_nodes = || {
+        let mut candidates = lawsearch::search(index, document, &retrieval_query, analyze_options)
+            .unwrap_or_default();
+        prioritize_coordinated_matches(question, &mut candidates);
+        candidates
+            .into_iter()
+            .map(|candidate| candidate.node_id)
+            .collect::<Vec<_>>()
+    };
     let seeds: Vec<NodeId> = match &plan {
         QueryPlan::DirectAddress { written } => document
             .by_address(written)
@@ -174,43 +197,74 @@ pub fn answer(
             .unwrap_or_default(),
         // Capped. Every seed occupies a depth-zero slot, so an uncapped list
         // starves expansion of the budget it needs to follow a single edge.
-        QueryPlan::Focused => lawsearch::search(index, document, question, analyze_options)
-            .map(|candidates| {
-                candidates
-                    .iter()
-                    .take(options.max_seeds)
-                    .map(|c| c.node_id)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        QueryPlan::Focused => ranked_nodes().into_iter().take(options.max_seeds).collect(),
         // Every node with text, in document order. Expensive by design: this is
         // the only plan that can support a claim of absence.
-        QueryPlan::Exhaustive => document
-            .iter_nodes()
-            .filter(|node| !node.text.trim().is_empty())
-            .map(|node| node.id)
-            .collect(),
+        QueryPlan::Exhaustive if positive_shortlist => {
+            // Search the full index, but send only the strongest operative
+            // clauses into graph expansion. One decisive provision can prove a
+            // positive answer; failure to find one remains focused coverage and
+            // can therefore produce only `insufficient_evidence`, never a
+            // false claim that the provision is absent.
+            ranked_nodes().into_iter().take(options.max_seeds).collect()
+        }
+        QueryPlan::Exhaustive => {
+            // Put likely answers first without weakening the coverage claim.
+            // If the whole document fits, this is still exhaustive; if it does
+            // not, the most relevant clauses survive the token budget.
+            let mut ordered = ranked_nodes();
+            for node in document
+                .iter_nodes()
+                .filter(|node| !node.text.trim().is_empty())
+            {
+                if !ordered.contains(&node.id) {
+                    ordered.push(node.id);
+                }
+            }
+            ordered
+        }
     };
     let retrieval_time = retrieval_started.elapsed();
 
     let expansion_started = Instant::now();
-    let reached = expand(document, graph, &seeds, limits);
+    let exhaustive_scope = matches!(plan, QueryPlan::Exhaustive) && !positive_shortlist;
+    let reached = if exhaustive_scope {
+        // Every text-bearing node is already a seed. Applying the focused
+        // expansion cap here would silently inspect only the first N nodes and
+        // then mislabel that prefix as exhaustive coverage.
+        seeds
+            .iter()
+            .copied()
+            .map(|node| Reached {
+                node,
+                path: GraphPath::default(),
+                depth: 0,
+            })
+            .collect()
+    } else {
+        let packed_limits = ExpansionLimits {
+            max_depth: limits.max_depth,
+            // Always retain every configured primary seed. With the production
+            // default this admits four primaries plus up to eight definitions,
+            // parents, conditions, or exceptions.
+            max_nodes: limits
+                .max_nodes
+                .min(FOCUSED_PACKED_NODES.max(options.max_seeds)),
+        };
+        expand(document, graph, &seeds, &packed_limits)
+    };
     let expansion_time = expansion_started.elapsed();
     let compilation_started = Instant::now();
-    let mut package = compile::compile(
+    let (mut package, compile_options) = compile_for_plan(
         document,
         graph,
         &reached,
         question,
         compiler,
         &options.compile,
+        &plan,
+        exhaustive_scope,
     )?;
-
-    // A focused plan may never report absence, however much it examined. An
-    // exhaustive one keeps whatever coverage compilation assigned.
-    if matches!(plan, QueryPlan::Exhaustive) && package.coverage == CoverageMode::Focused {
-        package.coverage = CoverageMode::Exhaustive;
-    }
 
     let included: Vec<_> = package
         .included()
@@ -220,8 +274,9 @@ pub fn answer(
         document,
         &included,
         question,
-        &options.compile,
+        &compile_options,
     ))?;
+    package.token_count = prompt.token_count();
     let compilation_time = compilation_started.elapsed();
 
     Ok(Answered {
@@ -236,4 +291,174 @@ pub fn answer(
             compilation: compilation_time,
         },
     })
+}
+
+/// Move candidates that express the complete requested concept ahead of nodes
+/// matching only generic vocabulary, without disturbing either group's base
+/// retrieval order.
+///
+/// Employee non-solicitation questions contain two independent concepts: a
+/// restrictive action and the people it targets. Long IP, confidentiality, and
+/// workplace provisions repeat `employees` and `contractors` enough to beat a
+/// short `shall not solicit any employee` clause under additive BM25. Requiring
+/// one term from each group is query coordination, not contract-specific
+/// boosting.
+fn prioritize_coordinated_matches(query: &str, candidates: &mut Vec<RetrievalCandidate>) {
+    if !route::is_employee_non_solicitation(query) {
+        return;
+    }
+
+    const ACTIONS: &[&str] = &[
+        "solicit",
+        "solicitation",
+        "hire",
+        "hiring",
+        "employ",
+        "employment",
+    ];
+    const TARGETS: &[&str] = &[
+        "person",
+        "persons",
+        "employee",
+        "employees",
+        "contractor",
+        "contractors",
+    ];
+    let coordinated = |candidate: &RetrievalCandidate| {
+        let matches = |terms: &[&str]| {
+            candidate
+                .matched_terms
+                .iter()
+                .any(|matched| terms.contains(&matched.folded.as_str()))
+        };
+        matches(ACTIONS) && matches(TARGETS)
+    };
+
+    // Stable partition: BM25/phrase fusion still decides order among complete
+    // matches and among partial matches.
+    let mut complete = Vec::with_capacity(candidates.len());
+    let mut partial = Vec::with_capacity(candidates.len());
+    for candidate in candidates.drain(..) {
+        if coordinated(&candidate) {
+            complete.push(candidate);
+        } else {
+            partial.push(candidate);
+        }
+    }
+    complete.append(&mut partial);
+    *candidates = complete;
+}
+
+fn compile_for_plan(
+    document: &LawDocument,
+    graph: &LegalGraph,
+    reached: &[Reached],
+    question: &str,
+    compiler: &PromptCompiler,
+    base_options: &CompileOptions,
+    plan: &QueryPlan,
+    exhaustive_scope: bool,
+) -> Result<(EvidencePackage, CompileOptions), CompileError> {
+    let initial_coverage = if exhaustive_scope {
+        CoverageMode::Exhaustive
+    } else {
+        CoverageMode::Focused
+    };
+    let mut compile_options = base_options.clone();
+    compile_options.token_budget = adaptive_token_budget(base_options.token_budget, plan, question);
+    compile_options.system = system_with_coverage(&base_options.system, initial_coverage);
+    let mut package = compile::compile(
+        document,
+        graph,
+        reached,
+        question,
+        compiler,
+        &compile_options,
+    )?;
+
+    // A focused plan may never report absence, however much it examined. An
+    // exhaustive plan earns that label only if the rendered prompt admitted
+    // every nonempty, nonduplicate node.
+    if exhaustive_scope {
+        if package
+            .omitted
+            .iter()
+            .any(|(_, reason)| *reason == OmissionReason::BudgetExhausted)
+        {
+            package.coverage = if route::partial_positive_is_safe(question)
+                && package.included().next().is_some()
+            {
+                CoverageMode::Focused
+            } else {
+                CoverageMode::InsufficientCoverage
+            };
+        } else if package.coverage == CoverageMode::Focused {
+            package.coverage = CoverageMode::Exhaustive;
+        }
+    }
+
+    // Remeasure after an optimistic coverage marker changes so the final prompt
+    // stays inside the same evidence budget the package reports.
+    if package.coverage != initial_coverage {
+        compile_options.system = system_with_coverage(&base_options.system, package.coverage);
+        package = compile::compile(
+            document,
+            graph,
+            reached,
+            question,
+            compiler,
+            &compile_options,
+        )?;
+        if exhaustive_scope
+            && package
+                .omitted
+                .iter()
+                .any(|(_, reason)| *reason == OmissionReason::BudgetExhausted)
+        {
+            package.coverage = if route::partial_positive_is_safe(question)
+                && package.included().next().is_some()
+            {
+                CoverageMode::Focused
+            } else {
+                CoverageMode::InsufficientCoverage
+            };
+        }
+    }
+    Ok((package, compile_options))
+}
+
+/// Cap prompt work according to the amount of document coverage the question
+/// actually needs. The configured budget remains a hard ceiling, so callers
+/// using a smaller context never have it silently enlarged.
+///
+/// Yes/no questions begin as exhaustive for safety: silence in a retrieved
+/// subset cannot prove a negative. When a positive provision can settle the
+/// question, however, relevance-ranked evidence gets a bounded first-pass
+/// budget. If that pass does not find decisive language, its downgraded
+/// coverage can only license `insufficient_evidence`, never `not_present`.
+#[must_use]
+pub fn adaptive_token_budget(base: usize, plan: &QueryPlan, question: &str) -> usize {
+    let cap = match plan {
+        QueryPlan::DirectAddress { .. } => 3_000,
+        QueryPlan::Definition { .. } => 4_000,
+        QueryPlan::Focused => 8_000,
+        QueryPlan::Exhaustive if route::partial_positive_is_safe(question) => 8_000,
+        QueryPlan::Exhaustive => base,
+    };
+    base.min(cap)
+}
+
+fn system_with_coverage(base: &str, coverage: CoverageMode) -> String {
+    let policy = match coverage {
+        CoverageMode::Focused => {
+            "Evidence coverage: focused. The excerpts are relevance-ranked selected evidence, not a complete reading. If an excerpt directly settles the question, use answered. Otherwise use insufficient_evidence. Do not use not_present."
+        }
+        CoverageMode::Exhaustive => {
+            "Evidence coverage: exhaustive. Every nonempty in-scope provision fit in the evidence, with likely matches first. If an excerpt directly settles the question, use answered. If none does, use not_present. Do not use insufficient_evidence merely because no matching provision exists."
+        }
+        CoverageMode::InsufficientCoverage => {
+            "Evidence coverage: insufficient. The requested full reading did not fit, or retrieval found no usable evidence. Use insufficient_evidence; do not use answered or not_present."
+        }
+    };
+    format!("{base}\n\n{policy}")
 }

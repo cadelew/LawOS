@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::verify::Claim;
 
 /// System instruction used by the online answer path and structured SFT data.
-pub const STRUCTURED_ANSWER_SYSTEM: &str = "Answer only from the evidence provided. Return exactly one JSON object and no markdown or commentary. The schema is {\"status\":\"answered|insufficient_evidence|not_present\",\"citations\":[{\"section\":\"exact evidence section\",\"quote\":\"verbatim supporting text\"}]}. Use answered only with at least one citation. Use insufficient_evidence when the evidence does not settle the question. Use not_present only when the evidence explicitly states that coverage is exhaustive.";
+pub const STRUCTURED_ANSWER_SYSTEM: &str = "Answer only from the EVIDENCE excerpts. Return exactly one JSON object and no markdown or commentary. The schema is {\"status\":\"answered|insufficient_evidence|not_present\",\"answer\":\"concise evidence-grounded answer or null\",\"citations\":[{\"section\":\"exact section value copied from an EVIDENCE header\",\"quote\":\"short verbatim supporting text copied from that same EVIDENCE excerpt\"}]}. Choose status in this order: (1) if any excerpt directly answers the question, use answered; (2) otherwise, if coverage is exhaustive, use not_present; (3) otherwise use insufficient_evidence. Never use insufficient_evidence when exhaustive coverage establishes that the requested clause is absent. For answered: give a direct answer, start with Yes or No when the question is yes/no, preserve every material number and negation exactly, and include only citations that directly support the answer. Copy each citation section exactly; never invent a section or a node-N placeholder unless that exact value appears in an EVIDENCE header. Keep each quote to the shortest decisive verbatim passage and never paraphrase a quote. One citation is enough when it fully supports the answer. Do not infer a missing fact and do not fabricate a quote saying that a fact is absent.";
 
 /// What an answer asserts about the evidence it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,8 @@ pub struct Citation {
 pub struct StructuredAnswer {
     /// What this answer asserts.
     pub status: AnswerStatus,
+    /// Concise user-facing answer. Present only when `status` is `answered`.
+    pub answer: Option<String>,
     /// Supporting citations. Empty unless the status is `answered`.
     #[serde(default)]
     pub citations: Vec<Citation>,
@@ -80,6 +82,15 @@ pub enum SchemaError {
     /// `answered` without a citation, which is an unsupported assertion.
     #[error("status is `answered` but no citation was given")]
     AnsweredWithoutCitation,
+    /// `answered` without any user-facing answer text.
+    #[error("status is `answered` but answer text is empty")]
+    AnsweredWithoutText,
+    /// A refusal or absence assertion carried answer text.
+    #[error("status is `{status}` but answer text was provided")]
+    TextWithoutAnswer {
+        /// Wire spelling of the non-answer status.
+        status: &'static str,
+    },
     /// A citation attached to a status that asserts nothing was found.
     #[error("status is `{status}` but {count} citation(s) were given")]
     CitationsWithoutAnswer {
@@ -117,9 +128,10 @@ impl AnswerStatus {
 impl StructuredAnswer {
     /// An answer supported by citations.
     #[must_use]
-    pub fn answered(citations: Vec<Citation>) -> Self {
+    pub fn answered(answer: impl Into<String>, citations: Vec<Citation>) -> Self {
         Self {
             status: AnswerStatus::Answered,
+            answer: Some(answer.into()),
             citations,
         }
     }
@@ -129,6 +141,7 @@ impl StructuredAnswer {
     pub fn insufficient() -> Self {
         Self {
             status: AnswerStatus::InsufficientEvidence,
+            answer: None,
             citations: Vec::new(),
         }
     }
@@ -138,6 +151,7 @@ impl StructuredAnswer {
     pub fn not_present() -> Self {
         Self {
             status: AnswerStatus::NotPresent,
+            answer: None,
             citations: Vec::new(),
         }
     }
@@ -162,8 +176,23 @@ impl StructuredAnswer {
     /// or when a citation carries no address.
     pub fn validate(&self) -> Result<(), SchemaError> {
         match self.status {
+            AnswerStatus::Answered
+                if self
+                    .answer
+                    .as_deref()
+                    .is_none_or(|answer| answer.trim().is_empty()) =>
+            {
+                return Err(SchemaError::AnsweredWithoutText);
+            }
             AnswerStatus::Answered if self.citations.is_empty() => {
                 return Err(SchemaError::AnsweredWithoutCitation);
+            }
+            AnswerStatus::InsufficientEvidence | AnswerStatus::NotPresent
+                if self.answer.is_some() =>
+            {
+                return Err(SchemaError::TextWithoutAnswer {
+                    status: self.status.as_str(),
+                });
             }
             AnswerStatus::InsufficientEvidence | AnswerStatus::NotPresent
                 if !self.citations.is_empty() =>
@@ -197,6 +226,35 @@ impl StructuredAnswer {
         Ok(answer)
     }
 
+    /// Parse model output while applying only information-losing safety repairs.
+    ///
+    /// Small models sometimes attach citations to a refusal even though the
+    /// refusal asserts no answer. Dropping those citations cannot create or
+    /// strengthen a legal claim, so the online path may safely return the
+    /// refusal instead of turning a valid inference into a failed job. Strict
+    /// training/evaluation target parsing remains available through [`Self::parse`].
+    pub fn parse_model_output(text: &str) -> Result<Self, SchemaError> {
+        let trimmed = text.trim();
+        let mut stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Self>();
+        let mut answer = stream
+            .next()
+            .transpose()?
+            .ok_or_else(|| serde_json::from_str::<Self>(trimmed).unwrap_err())?;
+        let trailing = &trimmed[stream.byte_offset()..];
+        if !trailing
+            .chars()
+            .all(|character| character.is_whitespace() || matches!(character, ']' | '}'))
+        {
+            // Re-run the ordinary parser to retain serde_json's precise error.
+            answer = serde_json::from_str(trimmed)?;
+        }
+        if answer.status != AnswerStatus::Answered && answer.answer.is_none() {
+            answer.citations.clear();
+        }
+        answer.validate()?;
+        Ok(answer)
+    }
+
     /// Render as the single-line JSON a training target is written in.
     ///
     /// # Errors
@@ -223,7 +281,7 @@ mod tests {
     /// The format a target is written in must be the format output is read in.
     #[test]
     fn a_target_round_trips_through_the_parser() {
-        let answer = StructuredAnswer::answered(vec![citation()]);
+        let answer = StructuredAnswer::answered("Consent is required.", vec![citation()]);
         let json = answer.to_json().expect("coherent");
         assert_eq!(StructuredAnswer::parse(&json).expect("parses"), answer);
 
@@ -239,10 +297,28 @@ mod tests {
     /// model that the citation list is optional.
     #[test]
     fn an_answer_without_a_citation_is_rejected() {
-        let json = r#"{"status":"answered","citations":[]}"#;
+        let json = r#"{"status":"answered","answer":"Consent is required.","citations":[]}"#;
         assert!(matches!(
             StructuredAnswer::parse(json),
             Err(SchemaError::AnsweredWithoutCitation),
+        ));
+    }
+
+    #[test]
+    fn answered_requires_user_facing_text() {
+        let json = r#"{"status":"answered","answer":"  ","citations":[{"section":"12.4(b)","quote":"shall not assign this Agreement"}]}"#;
+        assert!(matches!(
+            StructuredAnswer::parse(json),
+            Err(SchemaError::AnsweredWithoutText),
+        ));
+    }
+
+    #[test]
+    fn refusal_cannot_smuggle_answer_text_past_scoring() {
+        let json = r#"{"status":"insufficient_evidence","answer":"Consent is not required.","citations":[]}"#;
+        assert!(matches!(
+            StructuredAnswer::parse(json),
+            Err(SchemaError::TextWithoutAnswer { .. }),
         ));
     }
 
@@ -251,6 +327,7 @@ mod tests {
     fn a_refusal_that_cites_evidence_is_rejected() {
         let answer = StructuredAnswer {
             status: AnswerStatus::InsufficientEvidence,
+            answer: None,
             citations: vec![citation()],
         };
         assert!(matches!(
@@ -259,12 +336,41 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn online_parser_safely_drops_citations_from_a_refusal() {
+        let json = r#"{"status":"not_present","answer":null,"citations":[{"section":"12.4(b)","quote":"shall not assign this Agreement"}]}"#;
+        assert_eq!(
+            StructuredAnswer::parse_model_output(json).expect("safe repair"),
+            StructuredAnswer::not_present()
+        );
+        assert!(matches!(
+            StructuredAnswer::parse(json),
+            Err(SchemaError::CitationsWithoutAnswer { .. })
+        ));
+    }
+
+    #[test]
+    fn online_parser_drops_only_surplus_closing_delimiters() {
+        let repaired = StructuredAnswer::parse_model_output(
+            r#"{"status":"insufficient_evidence","answer":null,"citations":[]}]}"#,
+        )
+        .expect("surplus closing delimiter is information-free");
+        assert_eq!(repaired, StructuredAnswer::insufficient());
+        assert!(
+            StructuredAnswer::parse_model_output(
+                r#"{"status":"insufficient_evidence","answer":null,"citations":[]}garbage"#
+            )
+            .is_err()
+        );
+    }
+
     /// An address that is only whitespace cannot be resolved, so it is not a
     /// citation. Catching it here keeps `verify` from reporting `UnknownSection`
     /// for what is really a malformed answer.
     #[test]
     fn a_citation_without_an_address_is_rejected() {
-        let json = r#"{"status":"answered","citations":[{"section":"  ","quote":"x"}]}"#;
+        let json =
+            r#"{"status":"answered","answer":"x","citations":[{"section":"  ","quote":"x"}]}"#;
         assert!(matches!(
             StructuredAnswer::parse(json),
             Err(SchemaError::EmptySection { index: 0 }),
@@ -274,7 +380,8 @@ mod tests {
     /// Absent `citations` means none, so a bare refusal is legal output.
     #[test]
     fn citations_default_to_empty() {
-        let answer = StructuredAnswer::parse(r#"{"status":"not_present"}"#).expect("parses");
+        let answer =
+            StructuredAnswer::parse(r#"{"status":"not_present","answer":null}"#).expect("parses");
         assert_eq!(answer, StructuredAnswer::not_present());
     }
 
@@ -293,7 +400,7 @@ mod tests {
     /// the check that catches a real section quoted with a negation removed.
     #[test]
     fn claims_carry_their_quotes() {
-        let claims = StructuredAnswer::answered(vec![citation()]).claims();
+        let claims = StructuredAnswer::answered("Consent is required.", vec![citation()]).claims();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].section, "12.4(b)");
         assert_eq!(

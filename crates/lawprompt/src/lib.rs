@@ -21,7 +21,7 @@
 //!
 //! ```text
 //! <|im_start|>system\n{system}<|im_end|>\n
-//! <|im_start|>user\n{evidence frames}\n\n{question}<|im_end|>\n
+//! <|im_start|>user\n{evidence frames}\n\n{final instruction}\n\n{question}<|im_end|>\n
 //! <|im_start|>assistant\n<think>\n\n</think>\n\n
 //! ```
 //!
@@ -101,6 +101,11 @@ pub struct PromptRequest {
     pub system: Trusted,
     /// Evidence package, in document order.
     pub evidence: Vec<EvidenceFrame>,
+    /// Optional application-authored instruction repeated after long evidence.
+    ///
+    /// This keeps response-shape and coverage rules close to the question
+    /// without treating document or user text as trusted instructions.
+    pub final_instruction: Option<Trusted>,
     /// The user's question.
     pub question: Untrusted,
 }
@@ -114,6 +119,8 @@ pub enum Segment {
     System,
     /// An evidence frame body, by index into [`PromptRequest::evidence`].
     Evidence(usize),
+    /// Application-authored response policy placed after the evidence.
+    Instruction,
     /// The question body.
     Question,
 }
@@ -294,6 +301,17 @@ impl PromptCompiler {
 
         if !request.evidence.is_empty() {
             control!(out, segments, "\n");
+        }
+
+        if let Some(instruction) = &request.final_instruction {
+            control!(out, segments, "[RESPONSE_INSTRUCTIONS]\n");
+            let start = out.len();
+            out.push_str(instruction.as_str());
+            segments.push(SegmentRange {
+                segment: Segment::Instruction,
+                range: (start, out.len()),
+            });
+            control!(out, segments, "\n[/RESPONSE_INSTRUCTIONS]\n\n");
         }
 
         let (escaped_question, mut question_escapes) =

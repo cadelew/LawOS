@@ -38,6 +38,21 @@ fn seeds_of(doc: &LawDocument, addresses: &[&str]) -> Vec<NodeId> {
         .collect()
 }
 
+/// Unstructured filings can be one root node. They still need a nonempty,
+/// prompt-visible citation target that the verifier can match exactly.
+#[test]
+fn root_evidence_uses_its_stable_node_id_as_the_citation_address() {
+    let (_, unstructured, _, _) = build("This agreement remains effective until revoked.");
+    assert_eq!(
+        lawevidence::evidence_address(unstructured.root()),
+        unstructured.root().id.to_string()
+    );
+
+    let (_, structured, _, _) = build("1.1\nTerm. This agreement remains effective.");
+    let section = structured.by_address("1.1").expect("section parsed");
+    assert_eq!(lawevidence::evidence_address(section), "1.1");
+}
+
 // ---------------------------------------------------------------- expansion
 
 /// Expansion must terminate on a reference cycle.
@@ -229,6 +244,57 @@ Carve-out. Notwithstanding the foregoing, either party may assign to an Affiliat
     assert!(!package.requires_review());
 }
 
+/// Focused packing removes lexical distractors without trimming the exact
+/// number, negation, or qualifying exception that controls the answer.
+#[test]
+fn question_aware_packing_keeps_decisive_numbers_negation_and_qualifiers() {
+    use std::fmt::Write as _;
+
+    let mut source = String::from(
+        "9.\nRESTRICTIVE COVENANTS\n\
+         9.1\nEmployee Restriction. The Company shall not hire any Restricted Employee for eighteen (18) months after termination.\n\
+         9.2\nException. Notwithstanding the foregoing, Section 9.1 does not apply to a person responding to a general public advertisement.\n",
+    );
+    for section in 10..=30 {
+        let _ = writeln!(
+            source,
+            "{section}.1\nAdministration. Employee and contractor records must be retained for ordinary administration."
+        );
+    }
+
+    let (_, doc, graph, index) = build(&source);
+    let answered = lawevidence::answer(
+        &doc,
+        &graph,
+        &index,
+        "Does the agreement prohibit hiring Restricted Employees for 18 months?",
+        &compiler(),
+        &lawevidence::AnswerOptions::default(),
+    )
+    .expect("compiles");
+
+    let included: Vec<_> = answered.package.included().collect();
+    let rule = doc.by_address("9.1").expect("rule").id;
+    let exception = doc.by_address("9.2").expect("exception").id;
+    assert_eq!(answered.seeds.first(), Some(&rule));
+    assert!(
+        included.contains(&rule),
+        "the decisive prohibition was lost"
+    );
+    assert!(
+        included.contains(&exception),
+        "the qualifying exception was lost"
+    );
+    assert!(
+        included.len() <= 12,
+        "distractors filled the focused prompt"
+    );
+    assert_eq!(answered.package.coverage, CoverageMode::Focused);
+    assert!(answered.package.unqualified.is_empty());
+    assert!(answered.prompt.rendered.contains("eighteen (18) months"));
+    assert!(answered.prompt.rendered.contains("does not apply"));
+}
+
 /// When the exception cannot be fitted, the package says so.
 ///
 /// A budget too small to hold both is not a reason to answer from half of them.
@@ -333,6 +399,7 @@ fn the_package_never_exceeds_its_budget_after_rendering() {
             page: None,
             text: lawprompt::Untrusted::new(doc.by_address("1.1").expect("1.1").text.clone()),
         }],
+        final_instruction: None,
         question: lawprompt::Untrusted::new("q"),
     };
     let rendered = compiler
@@ -530,6 +597,9 @@ fn absence_questions_are_routed_to_an_exhaustive_plan() {
         "List all termination rights.",
         "Is the contract silent on governing law?",
         "Are there no assignment restrictions?",
+        "Does the contract contain a non-solicitation clause?",
+        "Is there a restriction on hiring the counterparty's employees?",
+        "Can a party terminate without cause?",
     ] {
         assert_eq!(
             route(question, &doc, &options),
@@ -537,6 +607,82 @@ fn absence_questions_are_routed_to_an_exhaustive_plan() {
             "{question:?} must not be answered from a handful of clauses",
         );
     }
+}
+
+#[test]
+fn partial_yes_no_scans_can_prove_presence_but_not_absence() {
+    assert!(lawevidence::partial_positive_is_safe(
+        "Does the agreement contain a change-of-control clause?"
+    ));
+    assert!(!lawevidence::partial_positive_is_safe(
+        "List all change-of-control clauses."
+    ));
+    assert!(!lawevidence::partial_positive_is_safe(
+        "Are there no assignment restrictions?"
+    ));
+}
+
+#[test]
+fn adaptive_prefill_budgets_preserve_full_absence_coverage() {
+    let focused = QueryPlan::Focused;
+    let exhaustive = QueryPlan::Exhaustive;
+    let direct = QueryPlan::DirectAddress {
+        written: "7.1".to_string(),
+    };
+    let definition = QueryPlan::Definition {
+        term: "Effective Date".to_string(),
+    };
+
+    assert_eq!(
+        lawevidence::adaptive_token_budget(14_400, &direct, "What does Section 7.1 say?"),
+        3_000
+    );
+    assert_eq!(
+        lawevidence::adaptive_token_budget(14_400, &definition, "What is Effective Date?"),
+        4_000
+    );
+    assert_eq!(
+        lawevidence::adaptive_token_budget(14_400, &focused, "Describe the renewal term."),
+        8_000
+    );
+    assert_eq!(
+        lawevidence::adaptive_token_budget(
+            14_400,
+            &exhaustive,
+            "Does the agreement contain a change-of-control clause?",
+        ),
+        8_000
+    );
+    assert_eq!(
+        lawevidence::adaptive_token_budget(
+            14_400,
+            &exhaustive,
+            "List all change-of-control clauses.",
+        ),
+        14_400
+    );
+    assert_eq!(
+        lawevidence::adaptive_token_budget(
+            14_400,
+            &exhaustive,
+            "Are there no assignment restrictions?",
+        ),
+        14_400
+    );
+    assert_eq!(
+        lawevidence::adaptive_token_budget(2_000, &focused, "Describe assignment."),
+        2_000
+    );
+}
+
+#[test]
+fn verbose_legal_questions_use_compact_operational_retrieval_terms() {
+    let query = lawevidence::retrieval_query(
+        "Does one party have the right to terminate if it undergoes a change of control, such as a merger or stock sale?",
+    );
+    assert!(query.contains("change control"));
+    assert!(query.contains("terminate"));
+    assert!(!query.contains("counterparty"));
 }
 
 /// A question naming a section resolves without touching an index.
@@ -574,4 +720,60 @@ fn an_exhaustive_plan_reports_exhaustive_coverage() {
     assert_eq!(answered.plan, QueryPlan::Exhaustive);
     assert!(!answered.seeds.is_empty());
     assert_eq!(answered.package.coverage, CoverageMode::Exhaustive);
+    assert!(
+        answered
+            .prompt
+            .rendered
+            .contains("Evidence coverage: exhaustive")
+    );
+}
+
+/// Exhaustive routing is an intention; the evidence budget decides whether the
+/// resulting package actually examined the whole document.
+#[test]
+fn a_budget_truncated_exhaustive_plan_reports_insufficient_coverage() {
+    let (_, doc, graph, index) = build(REAL);
+    let compiler = compiler();
+    let options = lawevidence::AnswerOptions {
+        compile: CompileOptions {
+            token_budget: 256,
+            ..CompileOptions::default()
+        },
+        limits: ExpansionLimits {
+            max_nodes: 1,
+            ..ExpansionLimits::default()
+        },
+        ..lawevidence::AnswerOptions::default()
+    };
+
+    let answered = lawevidence::answer(
+        &doc,
+        &graph,
+        &index,
+        "List all assignment provisions.",
+        &compiler,
+        &options,
+    )
+    .expect("compiles");
+
+    assert_eq!(answered.plan, QueryPlan::Exhaustive);
+    assert!(answered.seeds.len() > options.limits.max_nodes);
+    assert!(
+        answered
+            .package
+            .omitted
+            .iter()
+            .any(|(_, reason)| { *reason == OmissionReason::BudgetExhausted })
+    );
+    assert_eq!(
+        answered.package.coverage,
+        CoverageMode::InsufficientCoverage
+    );
+    assert!(answered.package.requires_review());
+    assert!(
+        answered
+            .prompt
+            .rendered
+            .contains("Evidence coverage: insufficient")
+    );
 }

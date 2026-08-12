@@ -84,6 +84,7 @@ fn matches_template_for_system_and_question() {
     let request = PromptRequest {
         system: Trusted::new("You analyze only the supplied agreement."),
         evidence: vec![],
+        final_instruction: None,
         question: Untrusted::new("May Buyer assign the agreement without consent?"),
     };
     let (rendered, _, _) = c.render(&request);
@@ -101,6 +102,7 @@ fn matches_template_for_empty_question() {
     let request = PromptRequest {
         system: Trusted::new("You analyze only the supplied agreement."),
         evidence: vec![],
+        final_instruction: None,
         question: Untrusted::new(""),
     };
     let (rendered, _, _) = c.render(&request);
@@ -114,6 +116,7 @@ fn matches_template_for_multiline_question() {
     let request = PromptRequest {
         system: Trusted::new("You analyze only the supplied agreement."),
         evidence: vec![],
+        final_instruction: None,
         question: Untrusted::new("line one\nline two\n\nline four"),
     };
     let (rendered, _, _) = c.render(&request);
@@ -127,6 +130,7 @@ fn matches_template_for_unicode_typography() {
     let request = PromptRequest {
         system: Trusted::new("You analyze only the supplied agreement."),
         evidence: vec![],
+        final_instruction: None,
         question: Untrusted::new(
             "the \u{201c}Agreement\u{201d} \u{2014} including \u{a7}\u{a7} 4.2(a)(iii) \u{2014} governs",
         ),
@@ -150,6 +154,7 @@ fn generation_prefix_includes_empty_thinking_block() {
     let request = PromptRequest {
         system: Trusted::new("s"),
         evidence: vec![],
+        final_instruction: None,
         question: Untrusted::new("q"),
     };
     let (rendered, _, _) = c.render(&request);
@@ -176,6 +181,7 @@ fn evidence_frames_preserve_turn_structure() {
                 "Neither party may assign this Agreement without the prior written consent of the other party.",
             ),
         }],
+        final_instruction: None,
         question: Untrusted::new("May Buyer assign the agreement without consent?"),
     };
     let (rendered, _, _) = c.render(&request);
@@ -195,6 +201,7 @@ fn control_tokens_appear_exactly_where_expected() {
     let request = PromptRequest {
         system: Trusted::new("You analyze only the supplied agreement."),
         evidence: vec![],
+        final_instruction: None,
         question: Untrusted::new("May Buyer assign the agreement without consent?"),
     };
     let compiled = c.compile(&request).unwrap();
@@ -233,6 +240,7 @@ fn segment_ranges_tile_the_prompt() {
             page: Some(1),
             text: Untrusted::new("Some provision text."),
         }],
+        final_instruction: None,
         question: Untrusted::new("A question?"),
     };
     let (rendered, segments, _) = c.render(&request);

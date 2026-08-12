@@ -96,9 +96,12 @@ impl ExcerptVerdict {
 
 /// Check claims against the exact ordered evidence excerpts emitted by a daemon.
 ///
-/// Address matching is exact and duplicates are rejected as ambiguous. Quotes
-/// use the same NFC and whitespace-folded comparison as full-document
-/// verification.
+/// Address matching is exact. When an address is duplicated, an exact quote may
+/// disambiguate it. When the model emits a wrong address, a quote that occurs in
+/// exactly one emitted excerpt safely recovers the source; callers should
+/// replace the model's label with that excerpt's canonical address before
+/// returning the answer. Quotes use the same NFC and
+/// whitespace-folded comparison as full-document verification.
 #[must_use]
 pub fn verify_excerpts(
     excerpts: &[(&str, &str, Option<&str>)],
@@ -107,32 +110,174 @@ pub fn verify_excerpts(
     claims
         .iter()
         .map(|claim| {
+            let quote = comparable(claim.quote.as_deref().unwrap_or_default());
             let matching: Vec<_> = excerpts
                 .iter()
                 .enumerate()
                 .filter(|(_, (address, _, _))| *address == claim.section)
                 .collect();
-            let verdict = match matching.as_slice() {
-                [] => ExcerptVerdict::UnknownSection,
-                [(index, (_, text, prompt_text))] => {
-                    let quote = claim.quote.as_deref().unwrap_or_default();
-                    let quote = comparable(quote);
-                    let source_contains = comparable(text).contains(&quote);
-                    let prompt_contains = prompt_text
-                        .is_some_and(|prompt_text| comparable(prompt_text).contains(&quote));
-                    if !quote.is_empty() && (source_contains || prompt_contains) {
-                        ExcerptVerdict::Supported {
+            let quoted_matching = quote_matches(&matching, &quote);
+            let verdict = match quoted_matching.as_slice() {
+                [index] => ExcerptVerdict::Supported {
+                    evidence_index: *index,
+                },
+                [_, ..] => ExcerptVerdict::AmbiguousSection,
+                [] => {
+                    // A unique exact quote is stronger evidence than a small
+                    // model's unreliable address label. This never turns a
+                    // paraphrase or duplicated boilerplate into support.
+                    let all: Vec<_> = excerpts.iter().enumerate().collect();
+                    match quote_matches(&all, &quote).as_slice() {
+                        [index] => ExcerptVerdict::Supported {
                             evidence_index: *index,
-                        }
-                    } else {
-                        ExcerptVerdict::QuoteNotFound
+                        },
+                        [_, ..] => ExcerptVerdict::AmbiguousSection,
+                        [] if matching.is_empty() => ExcerptVerdict::UnknownSection,
+                        [] => ExcerptVerdict::QuoteNotFound,
                     }
                 }
-                _ => ExcerptVerdict::AmbiguousSection,
             };
             (claim.clone(), verdict)
         })
         .collect()
+}
+
+fn quote_matches(excerpts: &[(usize, &(&str, &str, Option<&str>))], quote: &str) -> Vec<usize> {
+    if quote.is_empty() {
+        return Vec::new();
+    }
+    excerpts
+        .iter()
+        .filter_map(|(index, (_, text, prompt_text))| {
+            let source_contains =
+                comparable(text).contains(quote) || canonical_excerpt_quote(text, quote).is_some();
+            let prompt_contains = prompt_text.is_some_and(|prompt_text| {
+                comparable(prompt_text).contains(quote)
+                    || canonical_excerpt_quote(prompt_text, quote).is_some()
+            });
+            (source_contains || prompt_contains).then_some(*index)
+        })
+        .collect()
+}
+
+/// Recover source casing when a model capitalizes only the first quoted letter.
+///
+/// This is deliberately narrower than case-insensitive matching: every byte
+/// after the first character must remain exact, so changing `Party` to `party`
+/// inside a quote or dropping a negation still fails.
+#[must_use]
+pub fn canonical_excerpt_quote(source: &str, quote: &str) -> Option<String> {
+    if source.contains(quote) {
+        return Some(quote.to_owned());
+    }
+    let folded_source = comparable(source);
+    let folded_quote = comparable(quote);
+    if folded_source.contains(&folded_quote) {
+        return Some(folded_quote);
+    }
+    let first = folded_quote.chars().next()?;
+    let rest = &folded_quote[first.len_utf8()..];
+    for replacement in first.to_lowercase().chain(first.to_uppercase()) {
+        if replacement == first {
+            continue;
+        }
+        let candidate = format!("{replacement}{rest}");
+        if folded_source.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod excerpt_tests {
+    use super::{Claim, ExcerptVerdict, canonical_excerpt_quote, verify_excerpts};
+
+    #[test]
+    fn exact_quote_recovers_an_unknown_placeholder_address() {
+        let excerpts = [
+            ("node-0001", "Document title.", None),
+            ("5.1", "Party B shall not own the Program Content.", None),
+            ("8.1", "The parties are independent contractors.", None),
+        ];
+        let claim = Claim {
+            section: "node-0001".to_owned(),
+            quote: Some("Party B shall not own the Program Content.".to_owned()),
+        };
+        assert_eq!(
+            verify_excerpts(&excerpts, &[claim])[0].1,
+            ExcerptVerdict::Supported { evidence_index: 1 }
+        );
+    }
+
+    #[test]
+    fn exact_quote_recovers_a_wrong_legal_address() {
+        let excerpts = [
+            (
+                "(vii)",
+                "During the term, Rubicon shall not solicit employees.",
+                None,
+            ),
+            ("8.1", "The parties are independent contractors.", None),
+        ];
+        let claim = Claim {
+            section: "7.1".to_owned(),
+            quote: Some("During the term, Rubicon shall not solicit employees.".to_owned()),
+        };
+        assert_eq!(
+            verify_excerpts(&excerpts, &[claim])[0].1,
+            ExcerptVerdict::Supported { evidence_index: 0 }
+        );
+    }
+
+    #[test]
+    fn exact_quote_disambiguates_a_duplicate_legal_address() {
+        let excerpts = [
+            ("2.1", "The first agreement begins in 2020.", None),
+            ("2.1", "The amendment begins in 2024.", None),
+        ];
+        let claim = Claim {
+            section: "2.1".to_owned(),
+            quote: Some("The amendment begins in 2024.".to_owned()),
+        };
+        assert_eq!(
+            verify_excerpts(&excerpts, &[claim])[0].1,
+            ExcerptVerdict::Supported { evidence_index: 1 }
+        );
+    }
+
+    #[test]
+    fn duplicated_or_fabricated_quotes_remain_unsupported() {
+        let excerpts = [
+            ("1.1", "Boilerplate text.", None),
+            ("2.1", "Boilerplate text.", None),
+        ];
+        let duplicate = Claim {
+            section: "node-0001".to_owned(),
+            quote: Some("Boilerplate text.".to_owned()),
+        };
+        let fabricated = Claim {
+            section: "node-0002".to_owned(),
+            quote: Some("A fact not in the evidence.".to_owned()),
+        };
+        let verdicts = verify_excerpts(&excerpts, &[duplicate, fabricated]);
+        assert_eq!(verdicts[0].1, ExcerptVerdict::AmbiguousSection);
+        assert_eq!(verdicts[1].1, ExcerptVerdict::UnknownSection);
+    }
+
+    #[test]
+    fn sentence_initial_capitalization_recovers_exact_source_casing_only() {
+        let source = "Further, during the Term, Rubicon shall not solicit\nemployees.";
+        let quote = "During the Term, Rubicon shall not solicit employees.";
+        assert_eq!(
+            canonical_excerpt_quote(source, quote).as_deref(),
+            Some("during the Term, Rubicon shall not solicit employees.")
+        );
+        assert!(
+            canonical_excerpt_quote(source, "During the Term, Rubicon may solicit employees.")
+                .is_none()
+        );
+    }
 }
 
 /// Check every claim against the package that was actually sent.

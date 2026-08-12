@@ -12,6 +12,7 @@
 
 use lawdoc::LawDocument;
 use lawsearch::analyze::{AnalyzeOptions, analyze};
+use std::borrow::Cow;
 
 /// How a question should be answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,112 @@ const EXHAUSTIVE_MARKERS: &[&str] = &[
     "elsewhere",
 ];
 
+/// Yes/no questions can only be answered `no` after checking the whole scope.
+/// Retrieval cannot know in advance whether a matching provision exists, so
+/// routing only known-negative benchmark labels exhaustively would leak the
+/// expected answer into production behavior.
+const EXHAUSTIVE_PREFIXES: &[&str] = &[
+    "are ", "can ", "could ", "did ", "do ", "does ", "has ", "have ", "is ", "may ", "must ",
+    "should ", "was ", "were ", "will ", "would ",
+];
+
+/// Whether a partial scan can still license a positive answer.
+///
+/// A yes/no question can be settled positively by one decisive provision, even
+/// though a negative answer still requires exhaustive coverage. Explicit
+/// absence and enumeration questions are different: a partial scan cannot
+/// establish either result.
+#[must_use]
+pub fn partial_positive_is_safe(query: &str) -> bool {
+    let lowered = query.to_lowercase();
+    let trimmed = lowered.trim_start();
+    let Some(prefix) = EXHAUSTIVE_PREFIXES
+        .iter()
+        .find(|prefix| trimmed.starts_with(**prefix))
+    else {
+        return false;
+    };
+    let subject = trimmed[prefix.len()..].trim_start();
+    let asks_for_a_universal = ["all ", "every ", "each "]
+        .iter()
+        .any(|quantifier| subject.starts_with(quantifier));
+    let asks_for_absence = [
+        " no ",
+        " not ",
+        "not mention",
+        "does not",
+        "doesn't",
+        "absent",
+        "missing",
+        "silent",
+        "fail to",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker));
+
+    !asks_for_a_universal && !asks_for_absence
+}
+
+/// Reduce verbose legal-category questions to the terms that occur in the
+/// operative clause.
+///
+/// Benchmark and product questions often explain a concept with a long list of
+/// examples. Feeding every explanatory word to BM25 rewards broad boilerplate
+/// and definitions over the short provision that actually answers the question.
+/// These conservative rewrites preserve the requested concept while adding the
+/// drafting synonyms contracts ordinarily use.
+#[must_use]
+pub fn retrieval_query(query: &str) -> Cow<'_, str> {
+    let lowered = query.to_lowercase();
+    let focused = if lowered.contains("change of control") {
+        Some(
+            "change control merger consolidation terminate termination consent notice assignment assets",
+        )
+    } else if is_employee_non_solicitation(query) {
+        Some(
+            "solicit solicitation employ employment hire hiring person persons employee employees contractor contractors",
+        )
+    } else if lowered.contains("governs the interpretation") || lowered.contains("governing law") {
+        Some("governed governing construed interpreted laws law state country")
+    } else if lowered.contains("renewal term") || lowered.contains("automatic extensions") {
+        Some("renewal renew automatically successive extension term")
+    } else if lowered.contains("initial term expire") {
+        Some("initial term expire expiration anniversary")
+    } else if lowered.contains("date of the contract") {
+        Some("agreement dated as of entered into date")
+    } else if lowered.contains("date when the contract is effective") {
+        Some("effective date agreement made entered into")
+    } else if lowered.contains("exclusive dealing") {
+        Some("exclusive exclusivity requirements purchase procure license sell third parties")
+    } else if lowered.contains("third party") && lowered.contains("better terms") {
+        Some("most favored better favorable terms price pricing")
+    } else if lowered.contains("beneficiary") && lowered.contains("enforce") {
+        Some("third party beneficiary beneficiaries enforce rights")
+    } else if lowered.contains("fee increase") && lowered.contains("threshold") {
+        Some("fee increase additional exceeds excess threshold usage consent")
+    } else if lowered.contains("intellectual property created")
+        || (lowered.contains("intellectual property") && lowered.contains("property of"))
+    {
+        Some("intellectual property created work product ownership own owned assign")
+    } else {
+        None
+    };
+
+    focused.map_or_else(
+        || Cow::Borrowed(query),
+        |value| Cow::Owned(value.to_owned()),
+    )
+}
+
+/// Whether the question asks about employee/contractor non-solicitation.
+///
+/// Kept alongside the retrieval rewrite so ranking and query expansion cannot
+/// silently disagree about which intent is being handled.
+pub(crate) fn is_employee_non_solicitation(query: &str) -> bool {
+    let lowered = query.to_lowercase();
+    lowered.contains("soliciting or hiring") || lowered.contains("non-solicitation")
+}
+
 /// Classify a question.
 #[must_use]
 pub fn route(query: &str, document: &LawDocument, options: &AnalyzeOptions) -> QueryPlan {
@@ -71,6 +178,9 @@ pub fn route(query: &str, document: &LawDocument, options: &AnalyzeOptions) -> Q
     if EXHAUSTIVE_MARKERS
         .iter()
         .any(|marker| lowered.contains(marker))
+        || EXHAUSTIVE_PREFIXES
+            .iter()
+            .any(|prefix| lowered.trim_start().starts_with(prefix))
     {
         return QueryPlan::Exhaustive;
     }

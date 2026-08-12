@@ -740,6 +740,7 @@ fn compile_tokens(
     let request = lawprompt::PromptRequest {
         system: lawprompt::Trusted::new(CompileOptions::default().system),
         evidence: frames.to_vec(),
+        final_instruction: None,
         question: lawprompt::Untrusted::new(question.to_string()),
     };
     Ok(compiler

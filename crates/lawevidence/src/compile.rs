@@ -17,7 +17,7 @@
 //! is invisible afterwards. So identical text is collapsed and everything else
 //! is kept, even at the cost of tokens.
 
-use lawdoc::{EdgeKind, LawDocument, LegalGraph, NodeId};
+use lawdoc::{DocumentNode, EdgeKind, LawDocument, LegalGraph, NodeId};
 use lawprompt::{CompileError, EvidenceFrame, PromptCompiler, PromptRequest, Trusted, Untrusted};
 
 use crate::expand::{GraphPath, Reached};
@@ -44,6 +44,19 @@ pub enum OmissionReason {
     Duplicate,
     /// It carries no text.
     Empty,
+}
+
+/// Address a prompt excerpt with a legal section when one exists, otherwise
+/// with its stable node id. Root and unstructured evidence has no legal address,
+/// but the structured-answer schema still requires a nonempty citation target.
+#[must_use]
+pub fn evidence_address(node: &DocumentNode) -> String {
+    let address = node.address.to_string();
+    if address.is_empty() {
+        node.id.to_string()
+    } else {
+        address
+    }
 }
 
 /// The evidence selected for one question.
@@ -242,7 +255,7 @@ pub(crate) fn request_for(
             Some(EvidenceFrame {
                 node_id: node.id.to_string(),
                 document: options.document_id.clone(),
-                section: node.address.to_string(),
+                section: evidence_address(node),
                 // Pages arrive with a paginated extractor; a `.txt` source has
                 // none, and `unknown` is the honest rendering.
                 page: None,
@@ -254,6 +267,15 @@ pub(crate) fn request_for(
     PromptRequest {
         system: Trusted::new(options.system.clone()),
         evidence,
+        final_instruction: options
+            .system
+            .rfind("Evidence coverage:")
+            .map(|start| {
+                Trusted::new(format!(
+                    "{} Apply this status rule before writing. Return only valid JSON. If answered, use the fewest shortest decisive verbatim citations: normally one and never more than two. Copy each section and quote exactly, and preserve material numbers and negation. If insufficient_evidence or not_present, answer must be null and citations must be [].",
+                    &options.system[start..]
+                ))
+            }),
         question: Untrusted::new(question.to_string()),
     }
 }

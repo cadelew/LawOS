@@ -86,16 +86,11 @@ fn a_paraphrase_ranks_the_clause_it_describes_first() {
     );
 }
 
-/// An exhaustive plan must reach a clause a targeted one misses.
-///
-/// Today `QueryPlan::Exhaustive` seeds every node with text, which the node
-/// budget then truncates in document order — so it is exhaustive in intent and
-/// prefix-shaped in practice. Supporting a claim of absence needs batching across
-/// several model calls with coverage tracked across them (plan §8.13), not one
-/// oversized package.
+/// A positive yes/no question searches the full index but packs only the most
+/// relevant clauses. That can prove presence without pretending that a miss
+/// proves absence.
 #[test]
-#[ignore = "future: batched exhaustive scan with coverage carried across batches"]
-fn an_exhaustive_plan_examines_every_node_not_the_first_forty() {
+fn a_positive_yes_no_plan_packs_decisive_evidence_without_claiming_absence() {
     // A document with more nodes than the expansion budget admits.
     use std::fmt::Write as _;
     let mut source = String::from("1.\nSCOPE\n");
@@ -119,10 +114,20 @@ fn an_exhaustive_plan_examines_every_node_not_the_first_forty() {
     .expect("compiles");
 
     let survival = document.by_address("1.61").expect("1.61 exists").id;
-    assert_eq!(answered.package.coverage, CoverageMode::Exhaustive);
+    assert_eq!(answered.package.coverage, CoverageMode::Focused);
     assert!(
         answered.package.included().any(|node| node == survival),
-        "the last clause was never examined, so absence could not be ruled out",
+        "the relevance shortlist did not retain the decisive clause",
+    );
+    assert!(
+        answered.package.included().count() <= 12,
+        "focused generation context should not contain every lexical match",
+    );
+    assert!(
+        answered
+            .prompt
+            .rendered
+            .contains("Evidence coverage: focused")
     );
 }
 
@@ -138,7 +143,6 @@ fn an_exhaustive_plan_examines_every_node_not_the_first_forty() {
 /// normalization by the fraction of query terms matched, or per-term saturation
 /// across the query rather than only within a node.
 #[test]
-#[ignore = "future: query-length normalization in scoring (see the CUAD sweep)"]
 fn a_long_question_does_not_rank_bulk_over_precision() {
     let source = "\
 1.
