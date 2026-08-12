@@ -382,7 +382,13 @@ fn build_target(
         document,
         &answered.package,
         Some(&answered.prompt),
-        &StructuredAnswer::answered(citations.clone()).claims(),
+        &StructuredAnswer::answered(
+            citations
+                .first()
+                .map_or_else(String::new, |citation| citation.quote.clone()),
+            citations.clone(),
+        )
+        .claims(),
     )
     .into_iter()
     .zip(citations)
@@ -400,7 +406,10 @@ fn build_target(
         stats.downgraded_to_insufficient += 1;
         return StructuredAnswer::insufficient();
     }
-    StructuredAnswer::answered(proven)
+    let answer = proven
+        .first()
+        .map_or_else(String::new, |citation| citation.quote.clone());
+    StructuredAnswer::answered(answer, proven)
 }
 
 /// A quote for the overlap of a label and a provision.

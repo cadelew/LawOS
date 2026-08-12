@@ -8,16 +8,20 @@ from a deterministic mock to `lawrt-mac` without changing client behavior.
 
 ```text
 lawos ask
-  compile evidence + canonical prompt IDs
+  document.compile(source) -> DocumentHandle
        |
        v
 lawosd Unix socket
        |
        v
-FIFO macro scheduler ----> append-only audit sink
+daemon document service
+  parse -> index -> retrieve -> compile -> tokenize
        |
        v
-InferenceWorker
+bounded macro scheduler --> SQLite/WAL audit + idempotency claim
+       |
+       v
+supervised worker process
   mock or lawrt-mac
        |
        v
@@ -27,11 +31,12 @@ evidence event -> provisional token events -> schema + citation verifier
                               audited terminal completion
 ```
 
-`lawos-core` owns only the deterministic state machine. `lawosd` owns IDs,
-queueing, cancellation races, worker execution, clocks, audit, and transport.
-`lawos-protocol` owns versioned client/daemon messages and framing. Evidence and
-canonical prompt IDs cross the socket together; a backend must never rebuild or
-retokenize the prompt.
+`lawos-core` owns only the deterministic state machine. `lawosd` owns document
+handles, parsing, retrieval, prompt compilation, tokenization, job IDs, queueing,
+cancellation races, worker execution, clocks, audit, and transport.
+`lawos-protocol` owns versioned client/daemon messages and framing. Only the
+daemon-produced evidence and canonical IDs cross the worker boundary; neither
+can be supplied through `infer.submit`.
 
 ## State machine
 
@@ -78,9 +83,11 @@ or worker APIs.
 - [x] Continue job IDs and audit sequences across daemon generations.
 - [x] Replay queued jobs from the exact authorized request after restart.
 - [x] Fail orphaned `Running` jobs explicitly during restart reconciliation.
-- [ ] Make idempotency keys and request admission durable.
-- [ ] Add bounded queue/backpressure, deadlines, and authorization expiry.
-- [ ] Add daemon shutdown and forced worker-process crash supervision tests.
+- [x] Make idempotency keys and request admission durable and atomic with creation.
+- [x] Add bounded queue/token/memory admission and explicit overload rejection.
+- [x] Add queued/running deadlines and immutable authorization snapshots/expiry.
+- [x] Add graceful signal-driven daemon shutdown and drain active streams.
+- [x] Execute inference in a negotiated, supervised process with crash/hang tests.
 - [ ] Promote the length-prefixed payload from JSON to protobuf.
 
 ### 3. `lawrt-mac` adapter — in progress
@@ -91,10 +98,10 @@ or worker APIs.
   verify the final text with the canonical tokenizer.
 - [x] Keep model loading outside per-job execution and expose backend selection
   explicitly at daemon startup.
-- [ ] Negotiate model identity, context capacity, cancellation, and capabilities
-  at startup.
-- [ ] Report model load failures as durable explicit capability or worker failures
-  instead of failing daemon startup.
+- [x] Negotiate model identity, context capacity, tokenizer ABI, cancellation,
+  adapters, and telemetry at startup.
+- [x] Persist model-load failures as explicit worker capability status instead of
+  failing daemon startup.
 - [x] Capture synchronized prefill, TTFT, decode, token counts, model-load time,
   and process resident-memory telemetry on real requests.
 
@@ -111,10 +118,10 @@ or worker APIs.
 - [x] Carry the verified answer, per-citation verdicts, and finish reason in the
   versioned protocol and persist generation text, parsing, verdicts, and
   rejection in the SQLite terminal transition. Structured results arrived in
-  v3; the current v4 contract adds terminal metrics.
-- [ ] Add source-span identifiers to citation results so clients can navigate
+  v3; v4 added terminal metrics and v5 adds document handles and source locators.
+- [x] Add source-span identifiers to citation results so clients can navigate
   directly to the supporting raw document range.
-- [ ] Move prompt compilation into the daemon trust boundary so evidence,
+- [x] Move prompt compilation into the daemon trust boundary so evidence,
   rendered prompt bytes, and canonical IDs cannot be supplied inconsistently by
   a custom local client.
 
@@ -125,7 +132,7 @@ by job ID in the terminal audit record:
 
 | Metric | Owner |
 |---|---|
-| Retrieval and prompt compilation | CLI/request compiler, submitted as trace metadata |
+| Retrieval and prompt compilation | lawosd document service |
 | Queue wait | lawosd scheduler |
 | Model load | worker supervisor |
 | Prefill | inference worker |
@@ -135,7 +142,8 @@ by job ID in the terminal audit record:
 | Verification | answer verifier |
 | Total latency | daemon acceptance to terminal completion, plus pre-submit work when reported |
 
-Protocol v4 carries integer microsecond durations and raw token/memory counters;
+Protocol v7 carries concise answer text for objective quality scoring in addition
+to the v6 integer microsecond durations and raw token/memory counters;
 derived decode speed is computed by clients. Optional fields distinguish an
 unavailable measurement from zero work. Queued and running cancellations persist
 the measurements known at the winning terminal transition, while fields owned by

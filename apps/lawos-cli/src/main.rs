@@ -1,14 +1,14 @@
 //! The command-line client: ask one question, or measure the whole pipeline.
 //!
-//! `ask` compiles evidence and canonical prompt IDs, submits them to `lawosd`,
-//! and renders its ordered event stream. `eval` remains deliberately model-free
+//! `ask` uploads a document handle and submits only the question and execution
+//! intent to `lawosd`. `eval` remains deliberately model-free
 //! because it measures retrieval rather than generation quality.
 
 mod export;
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -18,12 +18,11 @@ use laweval::baseline::{ChunkOptions, chunk};
 use laweval::corpus::Corpus;
 use laweval::metrics::Report;
 use laweval::{CacheState, Span, StageTimings};
-use lawevidence::schema::STRUCTURED_ANSWER_SYSTEM;
-use lawevidence::{AnswerOptions, CompileOptions, CoverageMode};
+use lawevidence::{AnswerOptions, CompileOptions};
 use lawos_protocol::{
-    AdapterHandle, AdapterRequest, CapabilityHandle, ClientMessage, ClientMetrics, ClientRequest,
-    EvidenceContext, EvidenceCoverage, EvidenceItem, ExecutionIntent, JobMetrics, ModelHandle,
-    PROTOCOL_VERSION, ServerEvent, ServerMessage, Workflow, read_frame, write_frame,
+    AdapterHandle, AdapterRequest, CapabilityHandle, ClientMessage, ClientRequest, DocumentHandle,
+    ExecutionIntent, IdempotencyKey, JobMetrics, ModelHandle, PROTOCOL_VERSION, ServerEvent,
+    ServerMessage, SubmissionControl, Workflow, read_frame, write_frame,
 };
 use lawprompt::PromptCompiler;
 use lawsearch::Index;
@@ -65,6 +64,18 @@ enum Command {
         /// Force base-model execution without a runtime `LoRA`.
         #[arg(long)]
         no_adapter: bool,
+        /// Reuse this logical request after a disconnect.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Maximum seconds allowed to wait in the daemon queue.
+        #[arg(long, default_value_t = 30)]
+        queue_timeout_secs: u64,
+        /// Maximum seconds from submission through worker completion.
+        #[arg(long, default_value_t = 120)]
+        execution_timeout_secs: u64,
+        /// Output tokens reserved during admission.
+        #[arg(long, default_value_t = 256)]
+        max_output_tokens: u32,
     },
     /// Cancel a queued or running answer job.
     Cancel {
@@ -101,6 +112,9 @@ enum Command {
         /// Highest-ranked candidates admitted as expansion seeds.
         #[arg(long, default_value_t = 4)]
         max_seeds: usize,
+        /// Maximum canonical prompt tokens after evidence compilation.
+        #[arg(long, default_value_t = 6000)]
+        token_budget: usize,
     },
 }
 
@@ -129,6 +143,10 @@ fn main() -> Result<()> {
             model_handle,
             adapter_handle,
             no_adapter,
+            idempotency_key,
+            queue_timeout_secs,
+            execution_timeout_secs,
+            max_output_tokens,
         } => ask(
             &doc,
             &question,
@@ -148,19 +166,24 @@ fn main() -> Result<()> {
                     AdapterRequest::Auto
                 },
             },
+            idempotency_key,
+            queue_timeout_secs,
+            execution_timeout_secs,
+            max_output_tokens,
         ),
         Command::Cancel { job } => cancel(job, &cli.socket),
         Command::Eval {
             limit,
             categories,
             max_seeds,
+            token_budget,
         } => {
             let filter: Option<Vec<String>> = categories.map(|raw| {
                 raw.split(',')
                     .map(|name| name.trim().to_lowercase())
                     .collect()
             });
-            eval(limit, filter.as_deref(), max_seeds)
+            eval(limit, filter.as_deref(), max_seeds, token_budget)
         }
         Command::ExportSft {
             limit,
@@ -223,120 +246,92 @@ fn export_sft(options: &export::ExportOptions) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ask(
-    path: &PathBuf,
+    path: &Path,
     question: &str,
     show_prompt: bool,
     socket: &PathBuf,
     intent: ExecutionIntent,
+    idempotency_key: Option<String>,
+    queue_timeout_secs: u64,
+    execution_timeout_secs: u64,
+    max_output_tokens: u32,
 ) -> Result<()> {
-    let ask_started = Instant::now();
-    let load_started = Instant::now();
     let raw =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let document_load = load_started.elapsed();
-    let prepare_started = Instant::now();
-    let cleaned = lawdoc::clean(&raw, &CleanOptions::default());
-    let document = lawdoc::parse_cleaned(&cleaned);
-    let graph = LegalGraph::build(&document);
-    let analyze_options = AnalyzeOptions::default();
-    let index = Index::build(&document, &analyze_options);
-    let compiler = compiler()?;
-    let document_prepare = prepare_started.elapsed();
-
-    let answer_options = AnswerOptions {
-        compile: CompileOptions {
-            system: STRUCTURED_ANSWER_SYSTEM.to_owned(),
-            ..CompileOptions::default()
-        },
-        ..AnswerOptions::default()
-    };
-    let answered = lawevidence::answer(
-        &document,
-        &graph,
-        &index,
-        question,
-        &compiler,
-        &answer_options,
-    )
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
-
-    println!("plan:     {:?}", answered.plan);
-    println!("coverage: {:?}", answered.package.coverage);
-    println!("prefill:  {} tokens", answered.package.token_count);
-    if answered.package.requires_review() {
-        println!("REVIEW REQUIRED: {:?}", answered.package.unqualified);
-    }
-
     if show_prompt {
-        println!("\n--- prompt ---");
-        println!("{}", answered.prompt.rendered);
+        println!("prompt:   compiled inside lawosd (client rendering is disabled)");
     }
-
-    let evidence = answered
-        .package
-        .included()
-        .filter_map(|node_id| {
-            let node = document.node(node_id)?;
-            let (raw_start, raw_end) = cleaned.raw_span(node.span);
-            Some(EvidenceItem {
-                address: node.address.to_string(),
-                heading: node.heading.clone(),
-                raw_start,
-                raw_end,
-                text: node.text.clone(),
-                prompt_text: Some(compiler.reserved().escape(&node.text).0),
-            })
-        })
-        .collect();
-    let evidence_context = EvidenceContext {
-        coverage: match answered.package.coverage {
-            CoverageMode::Focused => EvidenceCoverage::Focused,
-            CoverageMode::Exhaustive => EvidenceCoverage::Exhaustive,
-            CoverageMode::InsufficientCoverage => EvidenceCoverage::Insufficient,
-        },
-        requires_review: answered.package.requires_review(),
-    };
-    let client_metrics = ClientMetrics {
-        document_load_micros: Some(duration_micros(document_load)),
-        document_prepare_micros: Some(duration_micros(document_prepare)),
-        route_micros: Some(duration_micros(answered.timings.route)),
-        retrieval_micros: Some(duration_micros(answered.timings.retrieval)),
-        expansion_micros: Some(duration_micros(answered.timings.expansion)),
-        prompt_compilation_micros: Some(duration_micros(answered.timings.compilation)),
-        total_before_submit_micros: Some(duration_micros(ask_started.elapsed())),
-    };
+    let handle = compile_document(socket, path, raw)?;
+    let key = idempotency_key.unwrap_or_else(|| logical_request_key(&handle, question, &intent));
+    let now = unix_ms();
     submit_and_stream(
         socket,
+        handle,
         question,
-        answered.prompt.ids,
-        evidence,
-        evidence_context,
-        client_metrics,
         intent,
+        SubmissionControl {
+            idempotency_key: IdempotencyKey::new(key),
+            queue_deadline_unix_ms: Some(
+                now.saturating_add(queue_timeout_secs.saturating_mul(1_000)),
+            ),
+            execution_deadline_unix_ms: Some(
+                now.saturating_add(execution_timeout_secs.saturating_mul(1_000)),
+            ),
+            max_output_tokens,
+        },
     )
 }
 
+fn compile_document(socket: &PathBuf, path: &Path, source_text: String) -> Result<DocumentHandle> {
+    let mut stream = UnixStream::connect(socket)
+        .with_context(|| format!("connecting to lawosd at {}", socket.display()))?;
+    write_frame(
+        &mut stream,
+        &ClientMessage::current(ClientRequest::DocumentCompile {
+            source_name: Some(path.to_string_lossy().into_owned()),
+            source_text,
+        }),
+    )?;
+    let message = read_frame::<ServerMessage>(&mut stream)?
+        .context("lawosd closed document compilation without a response")?;
+    anyhow::ensure!(
+        message.protocol_version == PROTOCOL_VERSION,
+        "lawosd responded with unsupported protocol version {}",
+        message.protocol_version
+    );
+    match message.event {
+        ServerEvent::DocumentReady {
+            document_handle,
+            document_id,
+            node_count,
+        } => {
+            println!("document: {} ({node_count} nodes)", document_id.0);
+            Ok(document_handle)
+        }
+        ServerEvent::Error { message, .. } => anyhow::bail!("lawosd: {message}"),
+        _ => anyhow::bail!("unexpected response to document.compile"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn submit_and_stream(
     socket: &PathBuf,
+    document_handle: DocumentHandle,
     question: &str,
-    prompt_ids: Vec<u32>,
-    evidence: Vec<EvidenceItem>,
-    evidence_context: EvidenceContext,
-    client_metrics: ClientMetrics,
     intent: ExecutionIntent,
+    control: SubmissionControl,
 ) -> Result<()> {
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("connecting to lawosd at {}", socket.display()))?;
     write_frame(
         &mut stream,
-        &ClientMessage::current(ClientRequest::Submit {
+        &ClientMessage::current(ClientRequest::InferSubmit {
+            document_handle,
             question: question.to_owned(),
-            prompt_ids,
-            evidence,
-            evidence_context,
-            client_metrics: Box::new(client_metrics),
-            intent,
+            execution_intent: intent,
+            control,
         }),
     )?;
 
@@ -350,8 +345,23 @@ fn submit_and_stream(
             message.protocol_version
         );
         match message.event {
-            ServerEvent::Accepted { job_id, selection } => {
+            ServerEvent::Accepted {
+                job_id,
+                selection,
+                reused,
+                admission,
+                ..
+            } => {
                 println!("job:      {job_id}");
+                if reused {
+                    println!("request:  resumed existing idempotent job");
+                }
+                println!(
+                    "admission: {} prompt + {} output tokens, {} MiB estimated",
+                    admission.prompt_tokens,
+                    admission.output_tokens,
+                    admission.memory_bytes / 1_048_576
+                );
                 println!(
                     "model:    {}@{} ({})",
                     selection.model.model_id,
@@ -419,34 +429,80 @@ fn submit_and_stream(
                 return Ok(());
             }
             ServerEvent::Error { message, .. } => anyhow::bail!("lawosd: {message}"),
+            ServerEvent::Rejected {
+                code,
+                retryable,
+                message,
+            } => anyhow::bail!(
+                "lawosd rejected request ({code:?}, retryable={retryable}): {message}"
+            ),
             ServerEvent::CancellationResult { .. } => {
                 anyhow::bail!("unexpected cancellation response on submission stream")
+            }
+            ServerEvent::DocumentReady { .. } => {
+                anyhow::bail!("unexpected document response on submission stream")
+            }
+            ServerEvent::Capabilities { .. } => {
+                anyhow::bail!("unexpected capability response on submission stream")
             }
         }
     }
 }
 
+fn logical_request_key(
+    document: &DocumentHandle,
+    question: &str,
+    intent: &ExecutionIntent,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let value = serde_json::json!({
+        "document": document,
+        "question": question,
+        "intent": intent,
+    });
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    format!("cli-sha256:{:x}", Sha256::digest(bytes))
+}
+
+fn unix_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 fn print_answer_result(answer: lawos_protocol::AnswerResult) {
     println!("result:   {:?}", answer.answer.status);
+    if let Some(text) = answer.answer.answer {
+        println!("text:     {text}");
+    }
     println!("finish:   {:?}", answer.finish_reason);
     for citation in answer.verification {
         println!(
             "citation: {} {:?}",
             citation.citation.section, citation.verdict
         );
+        if let Some(source) = citation.source {
+            println!(
+                "  source: {} {} bytes {}..{}",
+                source.node_id, source.span_id, source.raw_start, source.raw_end
+            );
+        }
     }
 }
 
 fn print_job_metrics(metrics: &JobMetrics) {
     println!("\nmetrics:");
-    print_micros("document load", metrics.client.document_load_micros);
-    print_micros("document prep", metrics.client.document_prepare_micros);
-    print_micros("routing", metrics.client.route_micros);
-    print_micros("retrieval", metrics.client.retrieval_micros);
-    print_micros("graph expansion", metrics.client.expansion_micros);
+    print_micros("document load", metrics.preparation.document_load_micros);
+    print_micros("document prep", metrics.preparation.document_prepare_micros);
+    print_micros("routing", metrics.preparation.route_micros);
+    print_micros("retrieval", metrics.preparation.retrieval_micros);
+    print_micros("graph expansion", metrics.preparation.expansion_micros);
     print_micros(
         "prompt compilation",
-        metrics.client.prompt_compilation_micros,
+        metrics.preparation.prompt_compilation_micros,
     );
     print_micros("queue wait", metrics.queue_wait_micros);
     print_micros("model load", metrics.inference.model_load_micros);
@@ -472,10 +528,6 @@ fn print_micros(label: &str, micros: Option<u64>) {
     }
 }
 
-fn duration_micros(duration: std::time::Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
-}
-
 fn cancel(job_id: u64, socket: &PathBuf) -> Result<()> {
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("connecting to lawosd at {}", socket.display()))?;
@@ -495,7 +547,9 @@ fn cancel(job_id: u64, socket: &PathBuf) -> Result<()> {
             println!("job {job_id}: {state:?}");
             Ok(())
         }
-        ServerEvent::Error { message, .. } => anyhow::bail!("lawosd: {message}"),
+        ServerEvent::Error { message, .. } | ServerEvent::Rejected { message, .. } => {
+            anyhow::bail!("lawosd: {message}")
+        }
         _ => anyhow::bail!("unexpected response to cancellation request"),
     }
 }
@@ -516,7 +570,12 @@ fn question_for(category: &str, label: &laweval::corpus::Labelled) -> String {
     label.question.clone()
 }
 
-fn eval(limit: usize, categories: Option<&[String]>, max_seeds: usize) -> Result<()> {
+fn eval(
+    limit: usize,
+    categories: Option<&[String]>,
+    max_seeds: usize,
+    token_budget: usize,
+) -> Result<()> {
     let labels = repo_root().join("artifacts/corpus/cuad-labels.json");
     let corpus = Corpus::load(&labels).map_err(|error| anyhow::anyhow!("{error}"))?;
     let text_dir = repo_root().join("artifacts/corpus/CUAD_v1/full_contract_txt");
@@ -562,6 +621,7 @@ fn eval(limit: usize, categories: Option<&[String]>, max_seeds: usize) -> Result
                     compiler: &compiler,
                     analyze_options: &analyze_options,
                     max_seeds,
+                    token_budget,
                 },
                 &question,
             )?;
@@ -620,6 +680,7 @@ struct PipelineInputs<'a> {
     compiler: &'a PromptCompiler,
     analyze_options: &'a AnalyzeOptions,
     max_seeds: usize,
+    token_budget: usize,
 }
 
 fn run_pipeline(inputs: &PipelineInputs<'_>, question: &str) -> Result<PipelineRun> {
@@ -631,10 +692,14 @@ fn run_pipeline(inputs: &PipelineInputs<'_>, question: &str) -> Result<PipelineR
         compiler,
         analyze_options,
         max_seeds,
+        token_budget,
     } = *inputs;
     let started = Instant::now();
     let options = AnswerOptions {
-        compile: CompileOptions::default(),
+        compile: CompileOptions {
+            token_budget,
+            ..CompileOptions::default()
+        },
         analyze: analyze_options.clone(),
         max_seeds,
         ..AnswerOptions::default()
