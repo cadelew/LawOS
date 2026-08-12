@@ -27,7 +27,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use lawrt_mac::{FinishReason, GenerateOptions, MacWorker};
+use lawrt_mac::{FinishReason, GenerateOptions, MacWorker, PromptCachePolicy};
 use lawtoken::LawTokenizer;
 
 /// Fixtures where the two implementations legitimately disagree.
@@ -43,6 +43,7 @@ use lawtoken::LawTokenizer;
 /// Rust and ships IDs. See `canonical_ids_are_immune_to_the_normalizer_gap`,
 /// which demonstrates that the production path is unaffected.
 const KNOWN_DIVERGENCES: &[&str] = &["accent_nfd"];
+static WORKER_LOCK: Mutex<()> = Mutex::new(());
 
 fn model_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models/qwen3-0.6b.gguf")
@@ -52,7 +53,7 @@ fn tokenizer_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/tokenizer/qwen3-8b/tokenizer.json")
 }
 
-/// Run `f` with a loaded worker, serialized across tests.
+/// Run `f` with a CPU-only worker, serialized across tests.
 ///
 /// The worker is created and **dropped** inside the lock rather than cached in a
 /// static. Two reasons, both learned the hard way:
@@ -64,19 +65,23 @@ fn tokenizer_path() -> PathBuf {
 ///   the Metal device while the model still holds residency sets, and the run
 ///   ends in `GGML_ASSERT(...) failed` and SIGABRT *after* every test passed.
 ///
+/// CPU-only loading matters here: tokenizer and generation correctness do not
+/// require Metal, and ordinary tests must not fail merely because the runner is
+/// denied permission to create a Metal command queue. Metal-specific tests use
+/// `with_metal_worker` and remain explicitly ignored by default.
+///
 /// Reloading per test is cheap because llama.cpp mmaps the weights.
-fn with_worker<R>(f: impl FnOnce(&MacWorker) -> R) -> R {
-    static LOCK: Mutex<()> = Mutex::new(());
+fn with_cpu_worker<R>(f: impl FnOnce(&MacWorker) -> R) -> R {
     // A panicking test poisons the mutex; recovering keeps one failure from
     // cascading into nine misleading ones.
-    let _guard = LOCK
+    let _guard = WORKER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // `{e:#}` rather than `{e}`: anyhow's plain Display shows only the outermost
     // context, so the actual cause is invisible. llama.cpp logs to stderr from
     // C++, so run with --nocapture when this fires.
-    let worker = MacWorker::load(&model_path()).unwrap_or_else(|e| {
+    let worker = MacWorker::load_cpu(&model_path()).unwrap_or_else(|e| {
         panic!(
             "could not load model: {e:#}\n\
              run ./scripts/fetch-model.sh (it validates size; a truncated\n\
@@ -87,8 +92,475 @@ fn with_worker<R>(f: impl FnOnce(&MacWorker) -> R) -> R {
     f(&worker)
 }
 
+fn with_metal_worker<R>(f: impl FnOnce(&MacWorker) -> R) -> R {
+    let _guard = WORKER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let worker = MacWorker::load(&model_path()).unwrap_or_else(|e| {
+        panic!(
+            "could not load Metal model: {e:#}\n\
+             run ./scripts/fetch-model.sh and ensure the process has host GPU access"
+        )
+    });
+    f(&worker)
+}
+
 fn canonical() -> LawTokenizer {
     LawTokenizer::load(&tokenizer_path()).unwrap()
+}
+
+/// Small, isolated Metal smoke test for the single-prefix cache contract.
+///
+/// Run explicitly with `--ignored --exact prompt_cache_equivalence_and_timing`;
+/// it is excluded from ordinary test runs so CPU-only CI stays non-Metal.
+#[test]
+#[ignore = "requires the local 0.6B GGUF and an otherwise-idle Metal device"]
+fn prompt_cache_equivalence_and_timing() {
+    with_metal_worker(|worker| {
+        let tokenizer = canonical();
+        let evidence = "The Agreement is governed by the laws of Delaware. Assignment requires prior written consent.";
+        let prompt = |question: &str| {
+            tokenizer
+                .encode(&format!(
+                    "<|im_start|>system\nAnswer only from the evidence.<|im_end|>\n\
+                     <|im_start|>user\nEvidence: {evidence}\nQuestion: {question}<|im_end|>\n\
+                     <|im_start|>assistant\n<think>\n\n</think>\n\n"
+                ))
+                .expect("tokenize cache fixture")
+                .ids
+        };
+        let first_prompt = prompt("Which state's law governs?");
+        let second_prompt = prompt("Does assignment require consent?");
+        let base = GenerateOptions {
+            max_tokens: 12,
+            context_size: 512,
+            batch_size: 256,
+            micro_batch_size: 256,
+            seed: None,
+            prompt_cache_policy: PromptCachePolicy::Disabled,
+            prompt_cache_sessions: 1,
+        };
+
+        let cold_uncached = {
+            let mut session = worker.session(&base).expect("cold uncached session");
+            session
+                .generate_streaming_cached(&first_prompt, &base, || false, |_, _| Ok(()))
+                .expect("cold uncached generation")
+        };
+
+        let cache_options = GenerateOptions {
+            prompt_cache_policy: PromptCachePolicy::SinglePrefix,
+            ..base.clone()
+        };
+        let (cache_first, repeated, shared_prefix) = {
+            let mut session = worker.session(&cache_options).expect("cache session");
+            let first = session
+                .generate_streaming_cached(&first_prompt, &cache_options, || false, |_, _| Ok(()))
+                .expect("cache-enabled first generation");
+            let repeated = session
+                .generate_streaming_cached(&first_prompt, &cache_options, || false, |_, _| Ok(()))
+                .expect("identical repeated generation");
+            let shared = session
+                .generate_streaming_cached(&second_prompt, &cache_options, || false, |_, _| Ok(()))
+                .expect("shared-prefix generation");
+            (first, repeated, shared)
+        };
+        let different_uncached = {
+            let mut session = worker.session(&base).expect("different uncached session");
+            session
+                .generate_streaming_cached(&second_prompt, &base, || false, |_, _| Ok(()))
+                .expect("different uncached generation")
+        };
+
+        assert_eq!(cold_uncached.ids, cache_first.ids);
+        assert_eq!(cold_uncached.ids, repeated.ids);
+        assert_eq!(different_uncached.ids, shared_prefix.ids);
+
+        let row = |name: &str, generation: &lawrt_mac::Generation| {
+            serde_json::json!({
+                "name": name,
+                "prompt_tokens": generation.prompt_tokens,
+                "prompt_tokens_reused": generation.reused_prompt_tokens,
+                "prompt_tokens_evaluated": generation.evaluated_prompt_tokens,
+                "cache_hit": generation.reused_prompt_tokens > 0,
+                "prefill_micros": generation.timings.prefill.as_micros(),
+                "ttft_micros": generation.timings.time_to_first_token.map(|value| value.as_micros()),
+                "generated_ids": generation.ids,
+            })
+        };
+        println!(
+            "PROMPT_CACHE_RESULTS={}",
+            serde_json::json!({
+                "cold_uncached": row("cold_uncached", &cold_uncached),
+                "cache_enabled_first": row("cache_enabled_first", &cache_first),
+                "identical_repeated": row("identical_repeated", &repeated),
+                "different_question_cached": row("different_question_cached", &shared_prefix),
+                "different_question_uncached": row("different_question_uncached", &different_uncached),
+            })
+        );
+    });
+}
+
+/// Metal integration test for document isolation and bounded LRU eviction.
+#[test]
+#[ignore = "requires the local 0.6B GGUF and an otherwise-idle Metal device"]
+fn document_session_cache_isolates_and_evicts() {
+    with_metal_worker(|worker| {
+        let tokenizer = canonical();
+        let prompt = |evidence: &str, question: &str| {
+            tokenizer
+                .encode(&format!(
+                    "<|im_start|>system\nAnswer only from the evidence.<|im_end|>\n\
+                     <|im_start|>user\nEvidence: {evidence}\nQuestion: {question}<|im_end|>\n\
+                     <|im_start|>assistant\n<think>\n\n</think>\n\n"
+                ))
+                .expect("tokenize document-session fixture")
+                .ids
+        };
+        let document_a_first = prompt("The governing law is Delaware.", "What law governs?");
+        let document_a_follow_up = prompt(
+            "The governing law is Delaware.",
+            "Does Delaware law govern the agreement?",
+        );
+        let document_b = prompt(
+            "Assignment requires written consent.",
+            "Is consent required?",
+        );
+        let document_c = prompt("The term ends on June 1, 2030.", "When does the term end?");
+        let options = GenerateOptions {
+            max_tokens: 12,
+            context_size: 512,
+            batch_size: 256,
+            micro_batch_size: 256,
+            seed: None,
+            prompt_cache_policy: PromptCachePolicy::DocumentSessions,
+            prompt_cache_sessions: 2,
+        };
+        let uncached_options = GenerateOptions {
+            prompt_cache_policy: PromptCachePolicy::Disabled,
+            prompt_cache_sessions: 1,
+            ..options.clone()
+        };
+        let a_follow_up_uncached = {
+            let mut uncached = worker.session(&uncached_options).expect("uncached session");
+            uncached
+                .generate_streaming_cached(
+                    &document_a_follow_up,
+                    &uncached_options,
+                    || false,
+                    |_, _| Ok(()),
+                )
+                .expect("uncached follow-up")
+        };
+        let mut session = worker.session(&options).expect("document cache session");
+        let run = |session: &mut lawrt_mac::MacSession<'_>, ids: &[u32], key: &str| {
+            session
+                .generate_streaming_document_cached(
+                    ids,
+                    Some(key),
+                    &options,
+                    || false,
+                    |_, _| Ok(()),
+                )
+                .expect("document-session generation")
+        };
+
+        let a_first = run(&mut session, &document_a_first, "document-a");
+        let b_first = run(&mut session, &document_b, "document-b");
+        let a_follow_up = run(&mut session, &document_a_follow_up, "document-a");
+        assert!(!a_first.prompt_cache_session_hit);
+        assert!(!b_first.prompt_cache_session_hit);
+        assert!(a_follow_up.prompt_cache_session_hit);
+        assert!(a_follow_up.reused_prompt_tokens > 0);
+        assert_eq!(a_follow_up.prompt_cache_resident_sessions, 2);
+
+        assert_eq!(a_follow_up.ids, a_follow_up_uncached.ids);
+
+        let c_first = run(&mut session, &document_c, "document-c");
+        assert_eq!(c_first.prompt_cache_evictions, 1);
+        let b_after_eviction = run(&mut session, &document_b, "document-b");
+        assert!(!b_after_eviction.prompt_cache_session_hit);
+        assert_eq!(b_after_eviction.reused_prompt_tokens, 0);
+        assert_eq!(b_after_eviction.prompt_cache_evictions, 1);
+    });
+}
+
+/// Production-sized 8B cache benchmark derived from the PennTex diagnostic case.
+#[test]
+#[ignore = "requires Qwen3-8B Q4, an existing diagnostic artifact, and idle Metal"]
+fn prompt_cache_8b_production_fixture() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = root.join("artifacts/models/tournament/Qwen3-8B-Q4_K_M.gguf");
+    let runs_path =
+        root.join("artifacts/benchmarks/tournament/qwen3-8b-q4-16k-adaptive-002/runs.jsonl");
+    let tokenizer = canonical();
+    let rows = std::fs::read_to_string(&runs_path).expect("read diagnostic fixture");
+    let row: serde_json::Value = rows
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find(|row: &serde_json::Value| {
+            row["phase"] == "quality" && row["case_id"] == "cuad-d0f52216889289fb"
+        })
+        .expect("PennTex diagnostic row");
+    let evidence = row["evidence"]
+        .as_array()
+        .expect("evidence array")
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            format!(
+                "[EVIDENCE id=\"{}\" section=\"{}\"]\n{}\n[/EVIDENCE]",
+                index + 1,
+                item["address"].as_str().unwrap_or("unknown"),
+                item["prompt_text"].as_str().expect("evidence prompt text")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prompt = |question: &str| {
+        tokenizer
+            .encode(&format!(
+                "<|im_start|>system\nYou answer contract questions only from the supplied evidence. Return concise JSON with exact citations.<|im_end|>\n\
+                 <|im_start|>user\n{evidence}\n\nReturn only valid JSON and preserve material numbers and negation.\nQuestion: {question}<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n\n</think>\n\n"
+            ))
+            .expect("tokenize production cache fixture")
+            .ids
+    };
+    let first_prompt = prompt("What is the date of the contract?");
+    let second_prompt = prompt("Who are the parties to the contract?");
+    assert!(
+        first_prompt.len() > 6_000,
+        "fixture should be production-sized, got {} tokens",
+        first_prompt.len()
+    );
+    let base = GenerateOptions {
+        max_tokens: 16,
+        context_size: 16_384,
+        batch_size: 2_048,
+        micro_batch_size: 512,
+        seed: None,
+        prompt_cache_policy: PromptCachePolicy::Disabled,
+        prompt_cache_sessions: 1,
+    };
+
+    let worker = MacWorker::load(&model_path).expect("load Qwen3-8B Q4");
+    let cold_uncached = {
+        let mut session = worker.session(&base).expect("cold uncached session");
+        session
+            .generate_streaming_cached(&first_prompt, &base, || false, |_, _| Ok(()))
+            .expect("cold uncached generation")
+    };
+    let cache_options = GenerateOptions {
+        prompt_cache_policy: PromptCachePolicy::SinglePrefix,
+        ..base.clone()
+    };
+    let (cache_first, repeated, shared_prefix) = {
+        let mut session = worker.session(&cache_options).expect("cache session");
+        let first = session
+            .generate_streaming_cached(&first_prompt, &cache_options, || false, |_, _| Ok(()))
+            .expect("cache-enabled first generation");
+        let repeated = session
+            .generate_streaming_cached(&first_prompt, &cache_options, || false, |_, _| Ok(()))
+            .expect("identical repeated generation");
+        let shared = session
+            .generate_streaming_cached(&second_prompt, &cache_options, || false, |_, _| Ok(()))
+            .expect("shared-prefix generation");
+        (first, repeated, shared)
+    };
+    let different_uncached = {
+        let mut session = worker.session(&base).expect("different uncached session");
+        session
+            .generate_streaming_cached(&second_prompt, &base, || false, |_, _| Ok(()))
+            .expect("different uncached generation")
+    };
+
+    assert_eq!(cold_uncached.ids, cache_first.ids);
+    assert_eq!(cold_uncached.ids, repeated.ids);
+    assert_eq!(different_uncached.ids, shared_prefix.ids);
+
+    let peak_memory_bytes = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|rss| rss.trim().parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024));
+    let row = |name: &str, generation: &lawrt_mac::Generation| {
+        serde_json::json!({
+            "name": name,
+            "prompt_tokens": generation.prompt_tokens,
+            "prompt_tokens_reused": generation.reused_prompt_tokens,
+            "prompt_tokens_evaluated": generation.evaluated_prompt_tokens,
+            "cache_hit": generation.reused_prompt_tokens > 0,
+            "prefill_micros": generation.timings.prefill.as_micros(),
+            "ttft_micros": generation.timings.time_to_first_token.map(|value| value.as_micros()),
+            "generated_ids": generation.ids,
+        })
+    };
+    println!(
+        "PROMPT_CACHE_8B_RESULTS={}",
+        serde_json::json!({
+            "model": model_path,
+            "fixture_runs": runs_path,
+            "peak_memory_bytes": peak_memory_bytes,
+            "cold_uncached": row("cold_uncached", &cold_uncached),
+            "cache_enabled_first": row("cache_enabled_first", &cache_first),
+            "identical_repeated": row("identical_repeated", &repeated),
+            "different_question_cached": row("different_question_cached", &shared_prefix),
+            "different_question_uncached": row("different_question_uncached", &different_uncached),
+        })
+    );
+}
+
+/// Production-sized A -> B -> A benchmark for document-keyed cache residency.
+#[test]
+#[ignore = "requires Qwen3-8B Q4, diagnostic artifacts, and idle Metal"]
+fn prompt_cache_8b_document_sessions_a_b_a() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = root.join("artifacts/models/tournament/Qwen3-8B-Q4_K_M.gguf");
+    let runs_path =
+        root.join("artifacts/benchmarks/tournament/qwen3-8b-q4-16k-adaptive-002/runs.jsonl");
+    let rows = std::fs::read_to_string(&runs_path).expect("read diagnostic fixture");
+    let parsed = rows
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect::<Vec<_>>();
+    let evidence_for = |case_id: &str| {
+        let row = parsed
+            .iter()
+            .find(|row| row["phase"] == "quality" && row["case_id"] == case_id)
+            .unwrap_or_else(|| panic!("missing diagnostic row {case_id}"));
+        row["evidence"]
+            .as_array()
+            .expect("evidence array")
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                format!(
+                    "[EVIDENCE id=\"{}\" section=\"{}\"]\n{}\n[/EVIDENCE]",
+                    index + 1,
+                    item["address"].as_str().unwrap_or("unknown"),
+                    item["prompt_text"].as_str().expect("evidence prompt text")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let tokenizer = canonical();
+    let make_prompt = |evidence: &str, question: &str| {
+        tokenizer
+            .encode(&format!(
+                "<|im_start|>system\nYou answer contract questions only from the supplied evidence. Return concise JSON with exact citations.<|im_end|>\n\
+                 <|im_start|>user\n{evidence}\n\nReturn only valid JSON and preserve material numbers and negation.\nQuestion: {question}<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n\n</think>\n\n"
+            ))
+            .expect("tokenize document-session fixture")
+            .ids
+    };
+    let evidence_a = evidence_for("cuad-d0f52216889289fb");
+    let evidence_b = evidence_for("cuad-dd928cc3ca472104");
+    let prompt_a_first = make_prompt(&evidence_a, "What is the date of the contract?");
+    let prompt_b_first = make_prompt(
+        &evidence_b,
+        "Does an assignment require the other party's prior written consent?",
+    );
+    let prompt_a_follow_up = make_prompt(&evidence_a, "Who are the parties to the contract?");
+    assert!(prompt_a_first.len() > 6_000);
+    assert!(prompt_b_first.len() > 6_000);
+
+    let cached_options = GenerateOptions {
+        max_tokens: 16,
+        context_size: 16_384,
+        batch_size: 2_048,
+        micro_batch_size: 512,
+        seed: None,
+        prompt_cache_policy: PromptCachePolicy::DocumentSessions,
+        prompt_cache_sessions: 2,
+    };
+    let uncached_options = GenerateOptions {
+        prompt_cache_policy: PromptCachePolicy::Disabled,
+        prompt_cache_sessions: 1,
+        ..cached_options.clone()
+    };
+    let worker = MacWorker::load(&model_path).expect("load Qwen3-8B Q4");
+    let uncached = |ids: &[u32]| {
+        let mut session = worker.session(&uncached_options).expect("uncached session");
+        session
+            .generate_streaming_cached(ids, &uncached_options, || false, |_, _| Ok(()))
+            .expect("uncached generation")
+    };
+    let a_first_uncached = uncached(&prompt_a_first);
+    let b_first_uncached = uncached(&prompt_b_first);
+    let a_follow_up_uncached = uncached(&prompt_a_follow_up);
+
+    let mut sessions = worker
+        .session(&cached_options)
+        .expect("allocate two 16K document sessions");
+    let run_cached = |sessions: &mut lawrt_mac::MacSession<'_>, ids: &[u32], key: &str| {
+        sessions
+            .generate_streaming_document_cached(
+                ids,
+                Some(key),
+                &cached_options,
+                || false,
+                |_, _| Ok(()),
+            )
+            .expect("document-session generation")
+    };
+    let a_first = run_cached(&mut sessions, &prompt_a_first, "document-a-penntex");
+    let b_first = run_cached(&mut sessions, &prompt_b_first, "document-b-cerence");
+    let a_follow_up = run_cached(&mut sessions, &prompt_a_follow_up, "document-a-penntex");
+
+    assert_eq!(a_first.ids, a_first_uncached.ids);
+    assert_eq!(b_first.ids, b_first_uncached.ids);
+    assert_eq!(a_follow_up.ids, a_follow_up_uncached.ids);
+    assert!(!a_first.prompt_cache_session_hit);
+    assert!(!b_first.prompt_cache_session_hit);
+    assert!(a_follow_up.prompt_cache_session_hit);
+    assert_eq!(a_first.prompt_cache_evictions, 0);
+    assert_eq!(b_first.prompt_cache_evictions, 0);
+    assert_eq!(a_follow_up.prompt_cache_evictions, 0);
+    assert_eq!(b_first.prompt_cache_resident_sessions, 2);
+    assert_eq!(a_follow_up.prompt_cache_resident_sessions, 2);
+    assert!(a_follow_up.reused_prompt_tokens > 6_000);
+
+    let peak_memory_bytes = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|rss| rss.trim().parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024));
+    let row = |name: &str, generation: &lawrt_mac::Generation| {
+        serde_json::json!({
+            "name": name,
+            "prompt_tokens": generation.prompt_tokens,
+            "session_hit": generation.prompt_cache_session_hit,
+            "prompt_tokens_reused": generation.reused_prompt_tokens,
+            "prompt_tokens_evaluated": generation.evaluated_prompt_tokens,
+            "evictions": generation.prompt_cache_evictions,
+            "resident_sessions": generation.prompt_cache_resident_sessions,
+            "prefill_micros": generation.timings.prefill.as_micros(),
+            "ttft_micros": generation.timings.time_to_first_token.map(|value| value.as_micros()),
+            "generated_ids": generation.ids,
+        })
+    };
+    println!(
+        "PROMPT_CACHE_8B_DOCUMENT_RESULTS={}",
+        serde_json::json!({
+            "model": model_path,
+            "fixture_runs": runs_path,
+            "sequence": ["document-a", "document-b", "document-a-follow-up"],
+            "peak_memory_bytes": peak_memory_bytes,
+            "a_first_uncached": row("a_first_uncached", &a_first_uncached),
+            "b_first_uncached": row("b_first_uncached", &b_first_uncached),
+            "a_follow_up_uncached": row("a_follow_up_uncached", &a_follow_up_uncached),
+            "a_first": row("a_first", &a_first),
+            "b_first": row("b_first", &b_first),
+            "a_follow_up": row("a_follow_up", &a_follow_up),
+        })
+    );
 }
 
 /// The adversarial corpus, mirroring `lawtoken`'s parity fixtures plus the
@@ -171,7 +643,7 @@ fn corpus() -> Vec<(&'static str, String)> {
 /// The headline test.
 #[test]
 fn llama_cpp_tokenizer_agrees_with_canonical() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
 
         let mut unexpected = Vec::new();
@@ -216,7 +688,7 @@ fn llama_cpp_tokenizer_agrees_with_canonical() {
 /// before BPE. Under llama.cpp they do not.
 #[test]
 fn the_divergence_is_the_nfc_normalizer() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
         let composed = "r\u{e9}sum\u{e9}";
         let decomposed = "re\u{301}sume\u{301}";
@@ -244,7 +716,7 @@ fn the_divergence_is_the_nfc_normalizer() {
 /// document containing decomposed Unicode — silently.
 #[test]
 fn canonical_ids_are_immune_to_the_normalizer_gap() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
         let decomposed = "re\u{301}sume\u{301} of the guarantor";
 
@@ -264,7 +736,7 @@ fn canonical_ids_are_immune_to_the_normalizer_gap() {
 /// token ID the daemon sends indexes into a different table.
 #[test]
 fn gguf_vocabulary_size_matches_the_model_config() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         // Padded for tensor alignment: 151936 = 128 x 1187, larger than the 151669
         // tokens that actually exist.
         assert_eq!(worker.n_vocab(), 151_936);
@@ -274,7 +746,7 @@ fn gguf_vocabulary_size_matches_the_model_config() {
 /// Control tokens must survive a round trip through the backend as themselves.
 #[test]
 fn control_token_ids_round_trip_through_llama_cpp() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         for (id, lexeme) in [
             (151_644u32, "<|im_start|>"),
             (151_645, "<|im_end|>"),
@@ -291,7 +763,7 @@ fn control_token_ids_round_trip_through_llama_cpp() {
 /// citations render differently depending on which side decoded them.
 #[test]
 fn detokenization_agrees_with_canonical() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
 
         let mut failures = Vec::new();
@@ -325,7 +797,7 @@ fn detokenization_agrees_with_canonical() {
 /// non-ASCII input, which is why it survives an English-only test suite.
 #[test]
 fn characters_split_across_tokens_survive_detokenization() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
 
         for text in [
@@ -349,7 +821,7 @@ fn characters_split_across_tokens_survive_detokenization() {
 /// The worker must accept canonical IDs and generate from exactly them.
 #[test]
 fn generates_from_canonical_ids() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
 
         let prompt = "<|im_start|>system\nYou are terse.<|im_end|>\n\
@@ -403,7 +875,7 @@ fn generates_from_canonical_ids() {
 /// not a measurement.
 #[test]
 fn greedy_generation_is_deterministic() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
         let ids = canonical
             .encode(
@@ -431,7 +903,7 @@ fn greedy_generation_is_deterministic() {
 /// reported differently. Collapsing them makes a truncated answer look complete.
 #[test]
 fn finish_reason_distinguishes_truncation_from_completion() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let canonical = canonical();
         let ids = canonical
             .encode(
@@ -459,7 +931,7 @@ fn finish_reason_distinguishes_truncation_from_completion() {
 /// once the daemon's cooperative cancellation flag becomes visible.
 #[test]
 fn streaming_generation_observes_cancellation() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         use std::cell::Cell;
 
         let canonical = canonical();
@@ -507,7 +979,7 @@ fn streaming_generation_observes_cancellation() {
 /// silently truncated into a prompt missing its tail.
 #[test]
 fn oversized_prompt_is_refused_not_truncated() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let ids: Vec<u32> = std::iter::repeat_n(9707u32, 600).collect();
         let err = worker
             .generate(
@@ -527,7 +999,7 @@ fn oversized_prompt_is_refused_not_truncated() {
 
 #[test]
 fn empty_prompt_is_refused() {
-    with_worker(|worker| {
+    with_cpu_worker(|worker| {
         let err = worker
             .generate(&[], &GenerateOptions::default())
             .unwrap_err();

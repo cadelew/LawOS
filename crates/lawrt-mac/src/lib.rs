@@ -29,10 +29,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use llama_cpp_2::TokenToStringError;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::model::{AddBos, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
@@ -43,6 +44,38 @@ use llama_cpp_2::token::LlamaToken;
 pub struct MacWorker {
     backend: LlamaBackend,
     model: LlamaModel,
+    offload_to_gpu: bool,
+}
+
+/// A persistent single-sequence context that can reuse an exact prompt prefix
+/// across sequential requests.
+pub struct MacSession<'model> {
+    context: LlamaContext<'model>,
+    cache_slots: Vec<Option<PromptCacheEntry>>,
+    cache_clock: u64,
+    batch_capacity: usize,
+    sequence_context_capacity: u32,
+    total_context_capacity: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PromptCacheEntry {
+    key: String,
+    prompt: Vec<u32>,
+    last_used: u64,
+}
+
+/// Cross-request prompt KV reuse policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCachePolicy {
+    /// Clear the KV state before every request. Use this for fair cold benchmarks.
+    #[default]
+    Disabled,
+    /// Retain one prompt and reuse its longest exact prefix on the next request.
+    SinglePrefix,
+    /// Retain bounded, independently addressed prompt prefixes for documents.
+    DocumentSessions,
 }
 
 /// What a generation run produced, and why it stopped.
@@ -57,6 +90,16 @@ pub struct Generation {
     pub finish: FinishReason,
     /// Prompt length as the worker received it.
     pub prompt_tokens: usize,
+    /// Prompt tokens whose KV state was retained from the previous request.
+    pub reused_prompt_tokens: usize,
+    /// Prompt tokens evaluated for this request after prefix reuse.
+    pub evaluated_prompt_tokens: usize,
+    /// Whether the requested document already had a resident cache slot.
+    pub prompt_cache_session_hit: bool,
+    /// Number of resident document sessions evicted for this request.
+    pub prompt_cache_evictions: usize,
+    /// Number of document sessions resident after this request.
+    pub prompt_cache_resident_sessions: usize,
     /// Wall-clock timings for this generation.
     pub timings: GenerationTimings,
 }
@@ -92,13 +135,21 @@ pub enum FinishReason {
 pub struct GenerateOptions {
     /// Maximum tokens to generate.
     pub max_tokens: usize,
-    /// Context window size.
+    /// Context window size available to each document session.
     pub context_size: u32,
     /// Sampling seed. `None` selects greedy decoding.
     ///
     /// Greedy by default because a benchmark that cannot be reproduced is not a
     /// measurement.
     pub seed: Option<u32>,
+    /// Maximum logical prompt batch submitted to llama.cpp at once.
+    pub batch_size: u32,
+    /// Physical micro-batch used while evaluating each logical batch.
+    pub micro_batch_size: u32,
+    /// Whether exact prompt prefixes may be reused across requests.
+    pub prompt_cache_policy: PromptCachePolicy,
+    /// Maximum document prefixes retained in one context.
+    pub prompt_cache_sessions: usize,
 }
 
 /// Settings for a deterministic runtime profiling pass.
@@ -207,6 +258,10 @@ impl Default for GenerateOptions {
             max_tokens: 256,
             context_size: 4096,
             seed: None,
+            batch_size: 2048,
+            micro_batch_size: 512,
+            prompt_cache_policy: PromptCachePolicy::Disabled,
+            prompt_cache_sessions: 1,
         }
     }
 }
@@ -216,6 +271,11 @@ fn validate_generation_request(
     options: &GenerateOptions,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!prompt_ids.is_empty(), "prompt must not be empty");
+    anyhow::ensure!(options.batch_size > 1, "batch_size must be at least two");
+    anyhow::ensure!(
+        options.micro_batch_size > 0 && options.micro_batch_size <= options.batch_size,
+        "micro_batch_size must be positive and no larger than batch_size"
+    );
     anyhow::ensure!(
         prompt_ids.len() < options.context_size as usize,
         "prompt of {} tokens does not fit a context of {}",
@@ -239,6 +299,11 @@ fn cancelled_generation(prompt_tokens: usize, prefill: Duration) -> Generation {
         ids: Vec::new(),
         finish: FinishReason::Cancelled,
         prompt_tokens,
+        reused_prompt_tokens: 0,
+        evaluated_prompt_tokens: 0,
+        prompt_cache_session_hit: false,
+        prompt_cache_evictions: 0,
+        prompt_cache_resident_sessions: 0,
         timings: GenerationTimings {
             prefill,
             ..GenerationTimings::default()
@@ -253,10 +318,87 @@ impl MacWorker {
     ///
     /// Returns an error if the backend cannot start or the model cannot load.
     pub fn load(model_path: &Path) -> anyhow::Result<Self> {
+        Self::load_with_model_params(model_path, &LlamaModelParams::default(), true)
+    }
+
+    /// Load a GGUF model without GPU offload.
+    ///
+    /// This is the portable correctness path for tokenizer and generation
+    /// differential tests. It deliberately avoids creating a Metal command
+    /// queue, so those tests can run in CPU-only CI and restricted sandboxes;
+    /// production and Metal-specific tests should use [`Self::load`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend cannot start or the model cannot load.
+    pub fn load_cpu(model_path: &Path) -> anyhow::Result<Self> {
+        Self::load_with_model_params(
+            model_path,
+            &LlamaModelParams::default()
+                .with_n_gpu_layers(0)
+                .with_split_mode(LlamaSplitMode::None)
+                .with_main_gpu(-1),
+            false,
+        )
+    }
+
+    fn load_with_model_params(
+        model_path: &Path,
+        model_params: &LlamaModelParams,
+        offload_to_gpu: bool,
+    ) -> anyhow::Result<Self> {
         let backend = LlamaBackend::init().context("initializing llama.cpp backend")?;
-        let model = LlamaModel::load_from_file(&backend, model_path, &LlamaModelParams::default())
+        let model = LlamaModel::load_from_file(&backend, model_path, model_params)
             .with_context(|| format!("loading model {}", model_path.display()))?;
-        Ok(Self { backend, model })
+        Ok(Self {
+            backend,
+            model,
+            offload_to_gpu,
+        })
+    }
+
+    /// Create a persistent inference context with bounded prompt-cache slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when llama.cpp cannot allocate the requested context.
+    pub fn session(&self, options: &GenerateOptions) -> anyhow::Result<MacSession<'_>> {
+        anyhow::ensure!(options.batch_size > 1, "batch_size must be at least two");
+        anyhow::ensure!(
+            options.micro_batch_size > 0 && options.micro_batch_size <= options.batch_size,
+            "micro_batch_size must be positive and no larger than batch_size"
+        );
+        anyhow::ensure!(
+            options.prompt_cache_sessions > 0,
+            "prompt_cache_sessions must be positive"
+        );
+        let sequence_capacity = match options.prompt_cache_policy {
+            PromptCachePolicy::DocumentSessions => options.prompt_cache_sessions,
+            PromptCachePolicy::Disabled | PromptCachePolicy::SinglePrefix => 1,
+        };
+        let total_context_size = options
+            .context_size
+            .checked_mul(u32::try_from(sequence_capacity)?)
+            .context("document-session context capacity overflow")?;
+        let context_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(total_context_size))
+            .with_n_batch(options.batch_size)
+            .with_n_ubatch(options.micro_batch_size)
+            .with_n_seq_max(u32::try_from(sequence_capacity)?)
+            .with_offload_kqv(self.offload_to_gpu)
+            .with_op_offload(self.offload_to_gpu);
+        let context = self
+            .model
+            .new_context(&self.backend, context_params)
+            .context("creating persistent llama.cpp context")?;
+        Ok(MacSession {
+            context,
+            cache_slots: vec![None; sequence_capacity],
+            cache_clock: 0,
+            batch_capacity: usize::try_from(options.batch_size)?,
+            sequence_context_capacity: options.context_size,
+            total_context_capacity: usize::try_from(total_context_size)?,
+        })
     }
 
     /// Vocabulary size as llama.cpp sees it, from the GGUF metadata.
@@ -340,6 +482,8 @@ impl MacWorker {
             .with_n_ctx(NonZeroU32::new(options.context_size))
             .with_n_batch(options.batch_size)
             .with_n_ubatch(options.micro_batch_size)
+            .with_offload_kqv(self.offload_to_gpu)
+            .with_op_offload(self.offload_to_gpu)
             .with_no_perf(false);
         let mut context = self
             .model
@@ -449,13 +593,7 @@ impl MacWorker {
     /// an unexpected `<|im_start|>` in generated output is a finding, and hiding
     /// it would make broken output look clean.
     fn token_bytes(&self, token: LlamaToken) -> Result<Vec<u8>, TokenToStringError> {
-        match self.model.token_to_piece_bytes(token, 8, true, None) {
-            Err(TokenToStringError::InsufficientBufferSpace(needed)) => {
-                let size = usize::try_from(-needed).unwrap_or(64);
-                self.model.token_to_piece_bytes(token, size, true, None)
-            }
-            other => other,
-        }
+        token_bytes(&self.model, token)
     }
 
     /// Generate from canonical token IDs.
@@ -487,6 +625,7 @@ impl MacWorker {
     ///
     /// Returns an error if the request is invalid, llama.cpp fails, a token
     /// cannot be rendered, or the emission callback rejects a token.
+    #[allow(clippy::too_many_lines)]
     pub fn generate_streaming<C, E>(
         &self,
         prompt_ids: &[u32],
@@ -503,8 +642,12 @@ impl MacWorker {
         if is_cancelled() {
             return Ok(cancelled_generation(prompt_ids.len(), Duration::ZERO));
         }
-        let context_params =
-            LlamaContextParams::default().with_n_ctx(NonZeroU32::new(options.context_size));
+        let context_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(options.context_size))
+            .with_n_batch(options.batch_size)
+            .with_n_ubatch(options.micro_batch_size)
+            .with_offload_kqv(self.offload_to_gpu)
+            .with_op_offload(self.offload_to_gpu);
         let mut context = self
             .model
             .new_context(&self.backend, context_params)
@@ -514,25 +657,45 @@ impl MacWorker {
             .map(|&id| i32::try_from(id).map(LlamaToken))
             .collect::<Result<_, _>>()
             .context("prompt contains a token id out of range")?;
-        let mut batch = LlamaBatch::new(options.context_size as usize, 1);
+        let batch_capacity = usize::try_from(options.batch_size)?;
+        let mut batch = LlamaBatch::new(batch_capacity, 1);
         let last_index = tokens.len() - 1;
-        for (position, token) in tokens.iter().enumerate() {
-            // Logits are only wanted for the final prompt token. Requesting them
-            // at every position wastes compute and memory proportional to the
-            // evidence package, which is the part that gets large.
-            batch
-                .add(
-                    *token,
-                    i32::try_from(position)?,
-                    &[0],
-                    position == last_index,
-                )
-                .map_err(|e| anyhow::anyhow!("building prompt batch: {e}"))?;
-        }
         let prefill_started = Instant::now();
-        context
-            .decode(&mut batch)
-            .map_err(|e| anyhow::anyhow!("prefill failed: {e}"))?;
+        let mut chunk_start = 0_usize;
+        while chunk_start < tokens.len() {
+            if is_cancelled() {
+                return Ok(cancelled_generation(
+                    prompt_ids.len(),
+                    prefill_started.elapsed(),
+                ));
+            }
+            let remaining = tokens.len() - chunk_start;
+            let mut chunk_length = remaining.min(batch_capacity);
+            if remaining == batch_capacity + 1 {
+                chunk_length -= 1;
+            }
+            let chunk_end = chunk_start + chunk_length;
+            batch.clear();
+            for (index_in_chunk, token) in tokens[chunk_start..chunk_end].iter().enumerate() {
+                let position = chunk_start
+                    .checked_add(index_in_chunk)
+                    .context("prompt position overflow")?;
+                // Logits are only wanted for the final prompt token. Requesting
+                // them at every position wastes memory proportional to evidence.
+                batch
+                    .add(
+                        *token,
+                        i32::try_from(position)?,
+                        &[0],
+                        position == last_index,
+                    )
+                    .map_err(|e| anyhow::anyhow!("building prompt batch: {e}"))?;
+            }
+            context
+                .decode(&mut batch)
+                .map_err(|e| anyhow::anyhow!("prefill failed: {e}"))?;
+            chunk_start = chunk_end;
+        }
         // Metal execution is asynchronous. Reading the requested final logits
         // synchronizes the prompt graph so prefill records completed work, not
         // only command submission.
@@ -601,11 +764,464 @@ impl MacWorker {
             ids,
             finish,
             prompt_tokens: prompt_ids.len(),
+            reused_prompt_tokens: 0,
+            evaluated_prompt_tokens: prompt_ids.len(),
+            prompt_cache_session_hit: false,
+            prompt_cache_evictions: 0,
+            prompt_cache_resident_sessions: 0,
             timings: GenerationTimings {
                 prefill,
                 time_to_first_token,
                 decode: decode_started.elapsed(),
             },
         })
+    }
+}
+
+fn token_bytes(model: &LlamaModel, token: LlamaToken) -> Result<Vec<u8>, TokenToStringError> {
+    match model.token_to_piece_bytes(token, 8, true, None) {
+        Err(TokenToStringError::InsufficientBufferSpace(needed)) => {
+            let size = usize::try_from(-needed).unwrap_or(64);
+            model.token_to_piece_bytes(token, size, true, None)
+        }
+        other => other,
+    }
+}
+
+impl MacSession<'_> {
+    /// Generate while reusing the longest exact prefix held by this session.
+    ///
+    /// The final prompt token is always evaluated again because KV state does
+    /// not preserve the logits required to sample the first output token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid request or a llama.cpp failure. Any
+    /// failure invalidates the whole session cache before it is returned.
+    #[allow(clippy::too_many_lines)]
+    pub fn generate_streaming_cached<C, E>(
+        &mut self,
+        prompt_ids: &[u32],
+        options: &GenerateOptions,
+        is_cancelled: C,
+        emit: E,
+    ) -> anyhow::Result<Generation>
+    where
+        C: FnMut() -> bool,
+        E: FnMut(u32, &[u8]) -> anyhow::Result<()>,
+    {
+        self.generate_streaming_document_cached(prompt_ids, None, options, is_cancelled, emit)
+    }
+
+    /// Generate with a document identity used to select an independent KV slot.
+    /// Exact prompt-token comparison still determines which KV cells are safe
+    /// to reuse, so a key collision or changed prompt cannot reuse stale state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid cache configuration, an invalid request, or
+    /// a llama.cpp failure. The affected document slot is invalidated on error.
+    #[allow(clippy::too_many_lines)]
+    pub fn generate_streaming_document_cached<C, E>(
+        &mut self,
+        prompt_ids: &[u32],
+        document_session_key: Option<&str>,
+        options: &GenerateOptions,
+        mut is_cancelled: C,
+        mut emit: E,
+    ) -> anyhow::Result<Generation>
+    where
+        C: FnMut() -> bool,
+        E: FnMut(u32, &[u8]) -> anyhow::Result<()>,
+    {
+        validate_generation_request(prompt_ids, options)?;
+        anyhow::ensure!(
+            self.sequence_context_capacity == options.context_size
+                && self.context.n_batch() == options.batch_size
+                && self.context.n_ubatch() == options.micro_batch_size,
+            "generation options do not match the persistent context"
+        );
+        if options.prompt_cache_policy == PromptCachePolicy::DocumentSessions {
+            anyhow::ensure!(
+                document_session_key.is_some(),
+                "document-session caching requires a session key"
+            );
+        }
+        let mut active_slot = None;
+        let result = (|| {
+            let generation_started = Instant::now();
+            if is_cancelled() {
+                return Ok(cancelled_generation(prompt_ids.len(), Duration::ZERO));
+            }
+
+            if options.prompt_cache_policy == PromptCachePolicy::Disabled {
+                self.context.clear_kv_cache();
+                self.cache_slots.iter_mut().for_each(|slot| *slot = None);
+            }
+            let cache_key = match options.prompt_cache_policy {
+                PromptCachePolicy::Disabled => None,
+                PromptCachePolicy::SinglePrefix => Some("single-prefix"),
+                PromptCachePolicy::DocumentSessions => document_session_key,
+            };
+            let owned_cache_key = cache_key.map(str::to_owned);
+            let (slot_index, session_hit, mut evictions) =
+                self.select_cache_slot(cache_key, options.prompt_cache_policy)?;
+            active_slot = Some(slot_index);
+            let sequence_id = i32::try_from(slot_index)?;
+            let cached_prompt = self.cache_slots[slot_index]
+                .as_ref()
+                .map_or(&[][..], |entry| entry.prompt.as_slice());
+            let mut reused =
+                reusable_prefix_tokens(options.prompt_cache_policy, cached_prompt, prompt_ids);
+            if self
+                .context
+                .kv_cache_seq_rm(sequence_id, Some(u32::try_from(reused)?), None)
+                .is_err()
+            {
+                self.clear_slot(slot_index)?;
+                if let Some(key) = owned_cache_key.clone() {
+                    self.cache_slots[slot_index] = Some(PromptCacheEntry {
+                        key,
+                        prompt: Vec::new(),
+                        last_used: self.cache_clock,
+                    });
+                }
+                reused = 0;
+            }
+            evictions += self.ensure_token_capacity(
+                slot_index,
+                prompt_ids.len().saturating_add(options.max_tokens),
+                reused,
+                self.total_context_capacity,
+            )?;
+            let tokens: Vec<LlamaToken> = prompt_ids
+                .iter()
+                .map(|&id| i32::try_from(id).map(LlamaToken))
+                .collect::<Result<_, _>>()
+                .context("prompt contains a token id out of range")?;
+            let mut batch = LlamaBatch::new(self.batch_capacity, 1);
+            let last_index = tokens.len() - 1;
+            let prefill_started = Instant::now();
+            let mut chunk_start = reused;
+            while chunk_start < tokens.len() {
+                if is_cancelled() {
+                    self.clear_slot(slot_index)?;
+                    return Ok(cancelled_generation(
+                        prompt_ids.len(),
+                        prefill_started.elapsed(),
+                    ));
+                }
+                let remaining = tokens.len() - chunk_start;
+                let mut chunk_length = remaining.min(self.batch_capacity);
+                if remaining == self.batch_capacity + 1 {
+                    chunk_length -= 1;
+                }
+                let chunk_end = chunk_start + chunk_length;
+                batch.clear();
+                for (offset, token) in tokens[chunk_start..chunk_end].iter().enumerate() {
+                    let position = chunk_start
+                        .checked_add(offset)
+                        .context("prompt position overflow")?;
+                    batch
+                        .add(
+                            *token,
+                            i32::try_from(position)?,
+                            &[sequence_id],
+                            position == last_index,
+                        )
+                        .map_err(|error| {
+                            anyhow::anyhow!("building cached prompt batch: {error}")
+                        })?;
+                }
+                self.context
+                    .decode(&mut batch)
+                    .map_err(|error| anyhow::anyhow!("cached prefill failed: {error}"))?;
+                chunk_start = chunk_end;
+            }
+            let _ = self.context.get_logits().first();
+            let prefill = prefill_started.elapsed();
+            if is_cancelled() {
+                self.clear_slot(slot_index)?;
+                return Ok(cancelled_generation(prompt_ids.len(), prefill));
+            }
+
+            let mut sampler = match options.seed {
+                Some(seed) => LlamaSampler::chain_simple([LlamaSampler::dist(seed)]),
+                None => LlamaSampler::chain_simple([LlamaSampler::greedy()]),
+            };
+            let mut ids = Vec::new();
+            let mut finish = FinishReason::MaxTokens;
+            let mut position = i32::try_from(tokens.len())?;
+            let decode_started = Instant::now();
+            let mut time_to_first_token = None;
+            while ids.len() < options.max_tokens {
+                if is_cancelled() {
+                    finish = FinishReason::Cancelled;
+                    break;
+                }
+                let token = sampler.sample(&self.context, batch.n_tokens() - 1);
+                sampler.accept(token);
+                if self.context.model.is_eog_token(token) {
+                    finish = FinishReason::EndOfGeneration;
+                    break;
+                }
+                let id = u32::try_from(token.0).context("generated token id out of range")?;
+                let bytes = token_bytes(self.context.model, token)
+                    .map_err(|error| anyhow::anyhow!("rendering generated token {id}: {error}"))?;
+                ids.push(id);
+                emit(id, &bytes)?;
+                time_to_first_token.get_or_insert_with(|| generation_started.elapsed());
+                batch.clear();
+                batch
+                    .add(token, position, &[sequence_id], true)
+                    .map_err(|error| anyhow::anyhow!("building cached decode batch: {error}"))?;
+                position += 1;
+                self.context
+                    .decode(&mut batch)
+                    .map_err(|error| anyhow::anyhow!("cached decode failed: {error}"))?;
+            }
+            let _ = self.context.get_logits().first();
+            if options.prompt_cache_policy == PromptCachePolicy::Disabled {
+                self.context.clear_kv_cache();
+                self.cache_slots.iter_mut().for_each(|slot| *slot = None);
+            } else {
+                self.context
+                    .kv_cache_seq_rm(sequence_id, Some(u32::try_from(prompt_ids.len())?), None)
+                    .map_err(|error| anyhow::anyhow!("trimming generated KV state: {error}"))?;
+                self.cache_clock = self.cache_clock.wrapping_add(1);
+                let entry = self.cache_slots[slot_index]
+                    .as_mut()
+                    .context("active prompt-cache slot disappeared")?;
+                entry.prompt.clear();
+                entry.prompt.extend_from_slice(prompt_ids);
+                entry.last_used = self.cache_clock;
+            }
+            Ok(Generation {
+                ids,
+                finish,
+                prompt_tokens: prompt_ids.len(),
+                reused_prompt_tokens: reused,
+                evaluated_prompt_tokens: prompt_ids.len() - reused,
+                prompt_cache_session_hit: session_hit,
+                prompt_cache_evictions: evictions,
+                prompt_cache_resident_sessions: self.resident_sessions(),
+                timings: GenerationTimings {
+                    prefill,
+                    time_to_first_token,
+                    decode: decode_started.elapsed(),
+                },
+            })
+        })();
+        if result.is_err() {
+            if let Some(slot_index) = active_slot {
+                let _ = self.clear_slot(slot_index);
+            } else {
+                self.context.clear_kv_cache();
+                self.cache_slots.iter_mut().for_each(|slot| *slot = None);
+            }
+        }
+        result
+    }
+
+    fn select_cache_slot(
+        &mut self,
+        key: Option<&str>,
+        policy: PromptCachePolicy,
+    ) -> anyhow::Result<(usize, bool, usize)> {
+        if policy == PromptCachePolicy::Disabled {
+            return Ok((0, false, 0));
+        }
+        let key = key.context("enabled prompt caching requires a cache key")?;
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        if let Some(index) = self
+            .cache_slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|entry| entry.key == key))
+        {
+            if let Some(entry) = self.cache_slots[index].as_mut() {
+                entry.last_used = self.cache_clock;
+            }
+            return Ok((index, true, 0));
+        }
+        let (index, evictions) =
+            if let Some(index) = self.cache_slots.iter().position(Option::is_none) {
+                (index, 0)
+            } else {
+                let index = self
+                    .least_recently_used(None)
+                    .context("prompt-cache has no slots")?;
+                self.clear_slot(index)?;
+                (index, 1)
+            };
+        self.cache_slots[index] = Some(PromptCacheEntry {
+            key: key.to_owned(),
+            prompt: Vec::new(),
+            last_used: self.cache_clock,
+        });
+        Ok((index, false, evictions))
+    }
+
+    fn ensure_token_capacity(
+        &mut self,
+        active_slot: usize,
+        active_required: usize,
+        active_retained: usize,
+        context_capacity: usize,
+    ) -> anyhow::Result<usize> {
+        let victims = token_capacity_eviction_plan(
+            &self.cache_slots,
+            active_slot,
+            active_required,
+            active_retained,
+            context_capacity,
+        )?;
+        for victim in &victims {
+            self.clear_slot(*victim)?;
+        }
+        Ok(victims.len())
+    }
+
+    fn least_recently_used(&self, excluded: Option<usize>) -> Option<usize> {
+        self.cache_slots
+            .iter()
+            .enumerate()
+            .filter(|(index, slot)| Some(*index) != excluded && slot.is_some())
+            .min_by_key(|(_, slot)| slot.as_ref().map_or(u64::MAX, |entry| entry.last_used))
+            .map(|(index, _)| index)
+    }
+
+    fn clear_slot(&mut self, index: usize) -> anyhow::Result<()> {
+        self.context
+            .kv_cache_seq_rm(i32::try_from(index)?, None, None)
+            .map_err(|error| anyhow::anyhow!("clearing prompt-cache session {index}: {error}"))?;
+        self.cache_slots[index] = None;
+        Ok(())
+    }
+
+    fn resident_sessions(&self) -> usize {
+        self.cache_slots
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+}
+
+fn token_capacity_eviction_plan(
+    slots: &[Option<PromptCacheEntry>],
+    active_slot: usize,
+    active_required: usize,
+    active_retained: usize,
+    context_capacity: usize,
+) -> anyhow::Result<Vec<usize>> {
+    let mut resident = active_retained
+        + slots
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != active_slot)
+            .filter_map(|(_, slot)| slot.as_ref())
+            .map(|entry| entry.prompt.len())
+            .sum::<usize>();
+    let additional = active_required.saturating_sub(active_retained);
+    let mut candidates: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .filter(|(index, slot)| *index != active_slot && slot.is_some())
+        .map(|(index, slot)| {
+            let entry = slot.as_ref().unwrap_or_else(|| unreachable!());
+            (index, entry.last_used, entry.prompt.len())
+        })
+        .collect();
+    candidates.sort_by_key(|(index, last_used, _)| (*last_used, *index));
+    let mut victims = Vec::new();
+    for (index, _, tokens) in candidates {
+        if resident.saturating_add(additional) <= context_capacity {
+            break;
+        }
+        resident = resident.saturating_sub(tokens);
+        victims.push(index);
+    }
+    anyhow::ensure!(
+        resident.saturating_add(additional) <= context_capacity,
+        "document prompt cannot fit beside any resident cache session"
+    );
+    Ok(victims)
+}
+
+fn longest_common_prefix(left: &[u32], right: &[u32]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn reusable_prefix_tokens(
+    policy: PromptCachePolicy,
+    cached_prompt: &[u32],
+    prompt_ids: &[u32],
+) -> usize {
+    if policy == PromptCachePolicy::Disabled {
+        return 0;
+    }
+    longest_common_prefix(cached_prompt, prompt_ids).min(prompt_ids.len().saturating_sub(1))
+}
+
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::{
+        PromptCacheEntry, PromptCachePolicy, longest_common_prefix, reusable_prefix_tokens,
+        token_capacity_eviction_plan,
+    };
+
+    #[test]
+    fn exact_prefix_reuse_stops_at_the_first_changed_token() {
+        assert_eq!(longest_common_prefix(&[1, 2, 3, 4], &[1, 2, 9, 4]), 2);
+        assert_eq!(longest_common_prefix(&[1, 2], &[1, 2, 3]), 2);
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[1]), 1);
+        assert_eq!(longest_common_prefix(&[1], &[9]), 0);
+        assert_eq!(longest_common_prefix(&[], &[1]), 0);
+    }
+
+    #[test]
+    fn disabled_policy_never_reuses_a_prefix() {
+        assert_eq!(
+            reusable_prefix_tokens(PromptCachePolicy::Disabled, &[1, 2, 3], &[1, 2, 3]),
+            0
+        );
+    }
+
+    #[test]
+    fn single_prefix_policy_keeps_the_final_prompt_token_for_evaluation() {
+        assert_eq!(
+            reusable_prefix_tokens(PromptCachePolicy::SinglePrefix, &[1, 2, 3], &[1, 2, 3]),
+            2
+        );
+        assert_eq!(
+            reusable_prefix_tokens(PromptCachePolicy::SinglePrefix, &[1, 2, 3], &[1, 2, 9]),
+            2
+        );
+    }
+
+    #[test]
+    fn document_capacity_evicts_least_recently_used_sessions_only_as_needed() {
+        let entry = |key: &str, tokens: usize, last_used| {
+            Some(PromptCacheEntry {
+                key: key.to_owned(),
+                prompt: vec![1; tokens],
+                last_used,
+            })
+        };
+        let slots = vec![
+            entry("active", 40, 4),
+            entry("old", 30, 1),
+            entry("new", 20, 3),
+        ];
+        assert_eq!(
+            token_capacity_eviction_plan(&slots, 0, 70, 40, 100).expect("one eviction"),
+            vec![1]
+        );
+        assert_eq!(
+            token_capacity_eviction_plan(&slots, 0, 95, 40, 100).expect("two evictions"),
+            vec![1, 2]
+        );
     }
 }
