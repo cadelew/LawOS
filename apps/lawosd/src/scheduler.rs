@@ -1,4 +1,4 @@
-//! FIFO macro scheduler and mock streaming inference worker.
+//! Durable bounded macro scheduler and inference worker contract.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -10,24 +10,31 @@ use std::time::{Duration, Instant};
 use lawevidence::schema::{
     AnswerStatus as EvidenceAnswerStatus, StructuredAnswer as EvidenceStructuredAnswer,
 };
+use lawevidence::verify::canonical_excerpt_quote;
 use lawevidence::{ExcerptVerdict, verify_excerpts};
 use lawos_core::job::{Job, JobEvent, JobId, JobState, StateChange, TransitionError};
 use lawos_protocol::{
-    AnswerResult, AnswerStatus, Citation, CitationVerdict, CitationVerification, ClientMetrics,
-    EvidenceContext, EvidenceCoverage, EvidenceItem, ExecutionIntent, ExecutionSelection,
-    GenerationFinishReason, InferenceMetrics, JobMetrics, ServerEvent, StructuredAnswer,
+    AdmissionEstimate, AnswerResult, AnswerStatus, AuthorizationSnapshot, Citation, CitationSource,
+    CitationVerdict, CitationVerification, DocumentId, EvidenceContext, EvidenceCoverage,
+    EvidenceItem, ExecutionIntent, ExecutionSelection, GenerationFinishReason, InferenceMetrics,
+    JobMetrics, PreparationMetrics, SelectedModel, ServerEvent, StructuredAnswer,
+    SubmissionControl, WorkerCapabilities,
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::audit::{
-    AUDIT_SCHEMA_VERSION, AuditRecord, AuditSink, PersistedGeneration, PersistedRequest,
-    RecoveredJob, timestamp_unix_ms,
+    AUDIT_SCHEMA_VERSION, AuditRecord, AuditSink, PersistedGeneration, PersistedOutcome,
+    PersistedRequest, RecoveredJob, SubmissionClaim, timestamp_unix_ms,
 };
 use crate::registry::{ExecutionRegistry, RegistryError};
 
-/// Untrusted content and routing intent accepted from the local protocol.
+/// Daemon-prepared inference input plus the client's untrusted routing intent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubmissionRequest {
+    /// Immutable source identity established by daemon document compilation.
+    pub document_id: DocumentId,
     /// User question.
     pub question: String,
     /// Canonical prompt token IDs supplied unchanged after authorization.
@@ -36,15 +43,19 @@ pub struct SubmissionRequest {
     pub evidence: Vec<EvidenceItem>,
     /// Coverage and review constraints produced with the evidence package.
     pub evidence_context: EvidenceContext,
-    /// Client-owned retrieval and prompt construction measurements.
-    pub client_metrics: ClientMetrics,
+    /// Daemon-owned retrieval and prompt construction measurements.
+    pub preparation_metrics: PreparationMetrics,
     /// Client execution preference subject to registry and capability policy.
     pub intent: ExecutionIntent,
+    /// Durable idempotency, token reservation, and deadline controls.
+    pub control: SubmissionControl,
 }
 
 /// Data authorized and prepared before a worker executes an answer request.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExecutionRequest {
+    /// Immutable source identity used to construct citation locators.
+    pub document_id: DocumentId,
     /// User question.
     pub question: String,
     /// Canonical prompt token IDs supplied unchanged to the worker.
@@ -53,10 +64,16 @@ pub struct ExecutionRequest {
     pub evidence: Vec<EvidenceItem>,
     /// Coverage and review constraints governing output validation.
     pub evidence_context: EvidenceContext,
-    /// Client-owned retrieval and prompt construction measurements.
-    pub client_metrics: ClientMetrics,
+    /// Daemon-owned retrieval and prompt construction measurements.
+    pub preparation_metrics: PreparationMetrics,
     /// Exact model and optional adapter authorized by the daemon.
     pub selection: ExecutionSelection,
+    /// Durable client lifecycle controls.
+    pub control: SubmissionControl,
+    /// Daemon-owned admission reservation.
+    pub admission: AdmissionEstimate,
+    /// Capability grant frozen at admission.
+    pub authorization: AuthorizationSnapshot,
 }
 
 /// Cooperative cancellation state shared with an executing worker.
@@ -86,7 +103,7 @@ pub struct WorkerError {
 }
 
 /// Why an inference worker returned control to the scheduler.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum WorkerFinishReason {
     /// The model emitted its end-of-generation marker.
     EndOfGeneration,
@@ -97,7 +114,7 @@ pub enum WorkerFinishReason {
 }
 
 /// Successful worker execution metadata.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WorkerOutput {
     /// Why generation ended.
     pub finish_reason: WorkerFinishReason,
@@ -125,10 +142,21 @@ impl WorkerError {
     const fn metrics(&self) -> InferenceMetrics {
         *self.metrics
     }
+
+    pub(crate) const fn wire_metrics(&self) -> InferenceMetrics {
+        self.metrics()
+    }
+
+    pub(crate) fn wire_message(&self) -> &str {
+        &self.message
+    }
 }
 
 /// Backend boundary owned by the macro scheduler.
 pub trait InferenceWorker: Send + Sync + 'static {
+    /// Returns the worker handshake used for dispatch compatibility checks.
+    fn capabilities(&self) -> WorkerCapabilities;
+
     /// Executes one already-authorized request and emits stable text fragments.
     ///
     /// Workers own token execution only. They do not mutate job state, reorder
@@ -161,7 +189,7 @@ pub struct MockWorkerConfig {
 impl Default for MockWorkerConfig {
     fn default() -> Self {
         Self {
-            tokens: [r#"{"status":"insufficient_evidence","citations":[]}"#]
+            tokens: [r#"{"status":"insufficient_evidence","answer":null,"citations":[]}"#]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -192,6 +220,25 @@ impl Default for MockWorker {
 }
 
 impl InferenceWorker for MockWorker {
+    fn capabilities(&self) -> WorkerCapabilities {
+        WorkerCapabilities {
+            model: SelectedModel {
+                handle: lawos_protocol::ModelHandle::new("model/mock-contract-base@1"),
+                model_id: "mock-contract-base".to_owned(),
+                revision: "1".to_owned(),
+            },
+            context_capacity: 8_192,
+            tokenizer_abi: "mock-tokenizer-v1".to_owned(),
+            cancellation: true,
+            adapters: false,
+            telemetry: ["prompt_tokens", "generated_tokens", "worker_micros"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            load_failure: None,
+        }
+    }
+
     fn execute(
         &self,
         request: &ExecutionRequest,
@@ -229,6 +276,47 @@ impl InferenceWorker for MockWorker {
     }
 }
 
+/// Worker placeholder that keeps the daemon available after a model load failure.
+pub struct UnavailableWorker {
+    capabilities: WorkerCapabilities,
+    failure: String,
+}
+
+impl UnavailableWorker {
+    /// Creates a worker handshake that durably rejects dispatch until restart.
+    #[must_use]
+    pub fn new(model: SelectedModel, context_capacity: u64, failure: impl Into<String>) -> Self {
+        let failure = failure.into();
+        Self {
+            capabilities: WorkerCapabilities {
+                model,
+                context_capacity,
+                tokenizer_abi: "unavailable".to_owned(),
+                cancellation: true,
+                adapters: false,
+                telemetry: Vec::new(),
+                load_failure: Some(failure.clone()),
+            },
+            failure,
+        }
+    }
+}
+
+impl InferenceWorker for UnavailableWorker {
+    fn capabilities(&self) -> WorkerCapabilities {
+        self.capabilities.clone()
+    }
+
+    fn execute(
+        &self,
+        _request: &ExecutionRequest,
+        _cancellation: &CancellationToken,
+        _emit: &mut dyn FnMut(String),
+    ) -> Result<WorkerOutput, WorkerError> {
+        Err(WorkerError::new(self.failure.clone()))
+    }
+}
+
 fn mock_metrics(request: &ExecutionRequest) -> InferenceMetrics {
     InferenceMetrics {
         prompt_tokens: Some(u64::try_from(request.prompt_ids.len()).unwrap_or(u64::MAX)),
@@ -257,6 +345,71 @@ pub enum SchedulerError {
     /// Submission was attempted after shutdown.
     #[error("scheduler is shutting down")]
     ShuttingDown,
+    /// A durable idempotency key was reused for different work.
+    #[error("idempotency key {0:?} was already used for a different request")]
+    IdempotencyConflict(String),
+    /// The key is empty or too large to store safely.
+    #[error("idempotency key must contain 1..=256 bytes")]
+    InvalidIdempotencyKey,
+    /// The bounded scheduler queue has no free slot.
+    #[error("scheduler overloaded: queued job limit {limit} reached")]
+    QueueFull {
+        /// Configured queue bound.
+        limit: usize,
+    },
+    /// Aggregate token reservation would exceed the configured limit.
+    #[error("scheduler overloaded: token admission requires {requested}, {available} available")]
+    TokenOverload {
+        /// Request reservation.
+        requested: u64,
+        /// Remaining capacity.
+        available: u64,
+    },
+    /// Aggregate memory reservation would exceed the configured limit.
+    #[error(
+        "scheduler overloaded: memory admission requires {requested} bytes, {available} available"
+    )]
+    MemoryOverload {
+        /// Request reservation.
+        requested: u64,
+        /// Remaining capacity.
+        available: u64,
+    },
+    /// Prompt and output reservation exceeds worker context.
+    #[error("request reserves {requested} tokens but worker context capacity is {capacity}")]
+    ContextCapacity {
+        /// Total request tokens.
+        requested: u64,
+        /// Worker limit.
+        capacity: u64,
+    },
+    /// A supplied deadline was already expired or internally inconsistent.
+    #[error("invalid or expired request deadlines")]
+    InvalidDeadline,
+}
+
+/// Bounded scheduler admission policy.
+#[derive(Clone, Debug)]
+pub struct SchedulerConfig {
+    /// Maximum waiting jobs; the currently running job is not counted.
+    pub max_queued_jobs: usize,
+    /// Maximum prompt plus reserved output tokens across queued/running jobs.
+    pub max_admitted_tokens: u64,
+    /// Maximum conservative request-owned memory across queued/running jobs.
+    pub max_admitted_memory_bytes: u64,
+    /// Conservative KV/workspace estimate per admitted token.
+    pub estimated_bytes_per_token: u64,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_queued_jobs: 32,
+            max_admitted_tokens: 131_072,
+            max_admitted_memory_bytes: 2 * 1024 * 1024 * 1024,
+            estimated_bytes_per_token: 16 * 1024,
+        }
+    }
 }
 
 /// A newly submitted job and its ordered event receiver.
@@ -267,14 +420,30 @@ pub struct JobSubmission {
     pub selection: ExecutionSelection,
     /// Ordered lifecycle, evidence, token, and completion events.
     pub events: mpsc::Receiver<ServerEvent>,
+    /// True when this is an attachment to an existing durable job.
+    pub reused: bool,
+    /// Committed request resource reservation.
+    pub admission: AdmissionEstimate,
+    /// Original authorization snapshot.
+    pub authorization: AuthorizationSnapshot,
 }
 
 struct JobEntry {
     job: Job,
     request: ExecutionRequest,
-    events: mpsc::Sender<ServerEvent>,
+    events: Vec<mpsc::Sender<ServerEvent>>,
     cancellation: CancellationToken,
     timing: JobTiming,
+    generated_text: String,
+    terminal: Option<TerminalSnapshot>,
+    admission_released: bool,
+}
+
+#[derive(Clone)]
+struct TerminalSnapshot {
+    error: Option<String>,
+    answer: Option<AnswerResult>,
+    metrics: JobMetrics,
 }
 
 struct JobTiming {
@@ -291,6 +460,9 @@ struct SchedulerState {
     jobs: HashMap<JobId, JobEntry>,
     queue: VecDeque<JobId>,
     shutting_down: bool,
+    idempotency: HashMap<String, (String, JobId)>,
+    admitted_tokens: u64,
+    admitted_memory_bytes: u64,
 }
 
 struct Shared {
@@ -299,13 +471,17 @@ struct Shared {
     worker: Arc<dyn InferenceWorker>,
     audit: Arc<dyn AuditSink>,
     registry: ExecutionRegistry,
+    capabilities: WorkerCapabilities,
+    config: SchedulerConfig,
+    worker_stopped: AtomicBool,
 }
 
-/// Single-worker FIFO macro scheduler.
+/// Single-worker FIFO scheduler with durable admission and deadline policy.
 #[derive(Clone)]
 pub struct Scheduler {
     shared: Arc<Shared>,
     worker_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    deadline_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Scheduler {
@@ -315,7 +491,12 @@ impl Scheduler {
     ///
     /// Returns an I/O error when the worker thread cannot be spawned.
     pub fn start(worker: Arc<dyn InferenceWorker>, audit: Arc<dyn AuditSink>) -> io::Result<Self> {
-        Self::start_with_registry(worker, audit, ExecutionRegistry::mock_default())
+        Self::start_with_config(
+            worker,
+            audit,
+            ExecutionRegistry::mock_default(),
+            SchedulerConfig::default(),
+        )
     }
 
     /// Starts a scheduler with an explicit validated execution registry.
@@ -328,17 +509,61 @@ impl Scheduler {
         audit: Arc<dyn AuditSink>,
         registry: ExecutionRegistry,
     ) -> io::Result<Self> {
+        Self::start_with_config(worker, audit, registry, SchedulerConfig::default())
+    }
+
+    /// Starts a scheduler with explicit registry and bounded admission policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when durable recovery or thread startup fails.
+    pub fn start_with_config(
+        worker: Arc<dyn InferenceWorker>,
+        audit: Arc<dyn AuditSink>,
+        registry: ExecutionRegistry,
+        config: SchedulerConfig,
+    ) -> io::Result<Self> {
         let snapshot = audit.snapshot()?;
+        let idempotency = snapshot
+            .idempotency
+            .iter()
+            .map(|record| {
+                (
+                    record.key.clone(),
+                    (
+                        record.request_fingerprint.clone(),
+                        JobId::new(record.job_id),
+                    ),
+                )
+            })
+            .collect();
         let mut state = SchedulerState {
             next_job_id: snapshot.next_job_id,
             next_audit_sequence: snapshot.next_sequence,
             jobs: HashMap::new(),
             queue: VecDeque::new(),
             shutting_down: false,
+            idempotency,
+            admitted_tokens: 0,
+            admitted_memory_bytes: 0,
         };
         for recovered in snapshot.recoverable_jobs {
             restore_job(&mut state, recovered)?;
         }
+        let (admitted_tokens, admitted_memory_bytes) =
+            state
+                .jobs
+                .values()
+                .fold((0_u64, 0_u64), |(tokens, memory), entry| {
+                    (
+                        tokens
+                            .saturating_add(entry.request.admission.prompt_tokens)
+                            .saturating_add(entry.request.admission.output_tokens),
+                        memory.saturating_add(entry.request.admission.memory_bytes),
+                    )
+                });
+        state.admitted_tokens = admitted_tokens;
+        state.admitted_memory_bytes = admitted_memory_bytes;
         let recovered_ids: Vec<_> = state.jobs.keys().copied().collect();
         for job_id in recovered_ids {
             let Some(job_state) = state.jobs.get(&job_id).map(|entry| entry.job.state()) else {
@@ -360,24 +585,39 @@ impl Scheduler {
                         Some("daemon restarted while worker execution was in flight".to_owned()),
                     )
                     .map_err(io::Error::other)?;
+                    release_admission(&mut state, job_id);
                 }
                 JobState::Completed | JobState::Cancelled | JobState::Failed => {}
             }
         }
+        let capabilities = worker.capabilities();
+        audit.record_worker_status(&capabilities)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             ready: Condvar::new(),
             worker,
             audit,
             registry,
+            capabilities,
+            config,
+            worker_stopped: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("lawos-scheduler".to_owned())
-            .spawn(move || worker_loop(&worker_shared))?;
+            .spawn(move || {
+                worker_loop(&worker_shared);
+                worker_shared.worker_stopped.store(true, Ordering::Release);
+                worker_shared.ready.notify_all();
+            })?;
+        let deadline_shared = Arc::clone(&shared);
+        let deadline_handle = thread::Builder::new()
+            .name("lawos-deadlines".to_owned())
+            .spawn(move || deadline_loop(&deadline_shared))?;
         Ok(Self {
             shared,
             worker_thread: Arc::new(Mutex::new(Some(handle))),
+            deadline_thread: Arc::new(Mutex::new(Some(deadline_handle))),
         })
     }
 
@@ -387,18 +627,13 @@ impl Scheduler {
     ///
     /// Returns [`SchedulerError`] when the scheduler is shutting down, auditing
     /// fails, or internal synchronization has been poisoned.
+    #[allow(clippy::too_many_lines)]
     pub fn submit(&self, request: SubmissionRequest) -> Result<JobSubmission, SchedulerError> {
-        let selection = self.shared.registry.resolve(&request.intent)?;
-        let request = ExecutionRequest {
-            question: request.question,
-            prompt_ids: request.prompt_ids,
-            evidence: request.evidence,
-            evidence_context: request.evidence_context,
-            client_metrics: request.client_metrics,
-            selection: selection.clone(),
-        };
-        let (sender, events) = mpsc::channel();
-        let accepted = Instant::now();
+        let key = request.control.idempotency_key.as_str();
+        if key.is_empty() || key.len() > 256 {
+            return Err(SchedulerError::InvalidIdempotencyKey);
+        }
+        let fingerprint = request_fingerprint(&request)?;
         let mut state = self
             .shared
             .state
@@ -407,36 +642,152 @@ impl Scheduler {
         if state.shutting_down {
             return Err(SchedulerError::ShuttingDown);
         }
+        if let Some((existing_fingerprint, job_id)) = state.idempotency.get(key).cloned() {
+            if existing_fingerprint != fingerprint {
+                return Err(SchedulerError::IdempotencyConflict(key.to_owned()));
+            }
+            return attach_existing(&mut state, self.shared.audit.as_ref(), job_id);
+        }
+
+        let now = now_unix_ms();
+        validate_deadlines(&request.control, now)?;
+        let (selection, authorization) = self.shared.registry.authorize(&request.intent, now)?;
+        self.shared
+            .registry
+            .negotiate(&selection, &self.shared.capabilities)?;
+        let admission = admission_estimate(&request, &self.shared.config);
+        let total_tokens = admission
+            .prompt_tokens
+            .saturating_add(admission.output_tokens);
+        if total_tokens > self.shared.capabilities.context_capacity {
+            return Err(SchedulerError::ContextCapacity {
+                requested: total_tokens,
+                capacity: self.shared.capabilities.context_capacity,
+            });
+        }
+        if state.queue.len() >= self.shared.config.max_queued_jobs {
+            return Err(SchedulerError::QueueFull {
+                limit: self.shared.config.max_queued_jobs,
+            });
+        }
+        let available_tokens = self
+            .shared
+            .config
+            .max_admitted_tokens
+            .saturating_sub(state.admitted_tokens);
+        if total_tokens > available_tokens {
+            return Err(SchedulerError::TokenOverload {
+                requested: total_tokens,
+                available: available_tokens,
+            });
+        }
+        let available_memory = self
+            .shared
+            .config
+            .max_admitted_memory_bytes
+            .saturating_sub(state.admitted_memory_bytes);
+        if admission.memory_bytes > available_memory {
+            return Err(SchedulerError::MemoryOverload {
+                requested: admission.memory_bytes,
+                available: available_memory,
+            });
+        }
+
+        let request = ExecutionRequest {
+            document_id: request.document_id,
+            question: request.question,
+            prompt_ids: request.prompt_ids,
+            evidence: request.evidence,
+            evidence_context: request.evidence_context.clone(),
+            preparation_metrics: request.preparation_metrics,
+            selection: selection.clone(),
+            control: request.control,
+            admission,
+            authorization: authorization.clone(),
+        };
+        let (sender, events) = mpsc::channel();
+        let accepted = Instant::now();
 
         let job_id = JobId::new(state.next_job_id);
-        state.next_job_id += 1;
-        self.shared.audit.store_request(
+        let persisted = PersistedRequest {
+            document_id: request.document_id.clone(),
+            question: request.question.clone(),
+            prompt_ids: request.prompt_ids.clone(),
+            evidence: request.evidence.clone(),
+            evidence_context: request.evidence_context.clone(),
+            preparation_metrics: request.preparation_metrics,
+            selection: selection.clone(),
+            control: request.control.clone(),
+            admission,
+            authorization: authorization.clone(),
+        };
+        let create = AuditRecord {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            sequence: state.next_audit_sequence,
+            timestamp_unix_ms: timestamp_unix_ms(),
+            job_id: job_id.get(),
+            event: "create".to_owned(),
+            from: None,
+            to: lawos_protocol::JobState::Created,
+            detail: None,
+            selection: selection.clone(),
+            generation: None,
+            metrics: None,
+        };
+        let queued = AuditRecord {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            sequence: state.next_audit_sequence.saturating_add(1),
+            timestamp_unix_ms: timestamp_unix_ms(),
+            job_id: job_id.get(),
+            event: "queue".to_owned(),
+            from: Some(lawos_protocol::JobState::Created),
+            to: lawos_protocol::JobState::Queued,
+            detail: None,
+            selection: selection.clone(),
+            generation: None,
+            metrics: None,
+        };
+        match self.shared.audit.claim_submission(
+            request.control.idempotency_key.as_str(),
+            &fingerprint,
             job_id.get(),
-            &PersistedRequest {
-                question: request.question.clone(),
-                prompt_ids: request.prompt_ids.clone(),
-                evidence: request.evidence.clone(),
-                evidence_context: request.evidence_context,
-                client_metrics: request.client_metrics,
-                selection: selection.clone(),
-            },
-        )?;
-        record_audit(
-            &mut state,
-            self.shared.audit.as_ref(),
-            job_id,
-            "create",
-            None,
-            JobState::Created,
-            None,
-            &selection,
-            None,
-            None,
-        )?;
+            &persisted,
+            &create,
+            &queued,
+        )? {
+            SubmissionClaim::Created => {}
+            SubmissionClaim::Existing {
+                job_id: existing,
+                request_fingerprint,
+            } => {
+                if request_fingerprint != fingerprint {
+                    return Err(SchedulerError::IdempotencyConflict(
+                        request.control.idempotency_key.0,
+                    ));
+                }
+                state.idempotency.insert(
+                    request.control.idempotency_key.0,
+                    (request_fingerprint, JobId::new(existing)),
+                );
+                return attach_existing(
+                    &mut state,
+                    self.shared.audit.as_ref(),
+                    JobId::new(existing),
+                );
+            }
+        }
+        state.next_job_id = state.next_job_id.saturating_add(1);
+        state.next_audit_sequence = state.next_audit_sequence.saturating_add(2);
+        state.idempotency.insert(
+            request.control.idempotency_key.0.clone(),
+            (fingerprint, job_id),
+        );
+        let mut job = Job::new(job_id);
+        let _queued_change = job.apply(JobEvent::Queue)?;
         let entry = JobEntry {
-            job: Job::new(job_id),
+            job,
             request,
-            events: sender,
+            events: vec![sender],
             cancellation: CancellationToken::default(),
             timing: JobTiming {
                 accepted,
@@ -445,31 +796,42 @@ impl Scheduler {
                 first_token: None,
                 recovered: false,
             },
+            generated_text: String::new(),
+            terminal: None,
+            admission_released: false,
         };
-        send_event(
+        broadcast_event(
             &entry.events,
-            ServerEvent::StateChanged {
+            &ServerEvent::StateChanged {
                 job_id: job_id.get(),
                 from: None,
                 to: wire_state(JobState::Created),
             },
         );
+        broadcast_event(
+            &entry.events,
+            &ServerEvent::StateChanged {
+                job_id: job_id.get(),
+                from: Some(lawos_protocol::JobState::Created),
+                to: lawos_protocol::JobState::Queued,
+            },
+        );
         state.jobs.insert(job_id, entry);
-        transition(
-            &mut state,
-            self.shared.audit.as_ref(),
-            job_id,
-            JobEvent::Queue,
-            None,
-        )?;
+        state.admitted_tokens = state.admitted_tokens.saturating_add(total_tokens);
+        state.admitted_memory_bytes = state
+            .admitted_memory_bytes
+            .saturating_add(admission.memory_bytes);
         state.queue.push_back(job_id);
         drop(state);
-        self.shared.ready.notify_one();
+        self.shared.ready.notify_all();
 
         Ok(JobSubmission {
             job_id,
             selection,
             events,
+            reused: false,
+            admission,
+            authorization,
         })
     }
 
@@ -511,11 +873,16 @@ impl Scheduler {
             Some(Box::new(metrics)),
         )?;
         state.queue.retain(|queued| *queued != job_id);
-        if let Some(entry) = state.jobs.get(&job_id) {
+        if let Some(entry) = state.jobs.get_mut(&job_id) {
             entry.cancellation.cancel();
-            send_event(
+            entry.terminal = Some(TerminalSnapshot {
+                error: None,
+                answer: None,
+                metrics,
+            });
+            broadcast_event(
                 &entry.events,
-                ServerEvent::Completion {
+                &ServerEvent::Completion {
                     job_id: job_id.get(),
                     state: wire_state(JobState::Cancelled),
                     error: None,
@@ -524,6 +891,7 @@ impl Scheduler {
                 },
             );
         }
+        release_admission(&mut state, job_id);
         Ok(change.to)
     }
 
@@ -571,7 +939,21 @@ impl Scheduler {
         if let Some(handle) = handle {
             let _result = handle.join();
         }
+        let deadline_handle = self
+            .deadline_thread
+            .lock()
+            .map_err(|_| SchedulerError::Poisoned)?
+            .take();
+        if let Some(handle) = deadline_handle {
+            let _result = handle.join();
+        }
         Ok(())
+    }
+
+    /// Returns the worker contract negotiated by this daemon generation.
+    #[must_use]
+    pub fn capabilities(&self) -> WorkerCapabilities {
+        self.shared.capabilities.clone()
     }
 }
 
@@ -600,14 +982,18 @@ fn restore_job(state: &mut SchedulerState, recovered: RecoveredJob) -> io::Resul
         JobEntry {
             job,
             request: ExecutionRequest {
+                document_id: recovered.request.document_id,
                 question: recovered.request.question,
                 prompt_ids: recovered.request.prompt_ids,
                 evidence: recovered.request.evidence,
                 evidence_context: recovered.request.evidence_context,
-                client_metrics: recovered.request.client_metrics,
+                preparation_metrics: recovered.request.preparation_metrics,
                 selection: recovered.request.selection,
+                control: recovered.request.control,
+                admission: recovered.request.admission,
+                authorization: recovered.request.authorization,
             },
-            events,
+            events: vec![events],
             cancellation: CancellationToken::default(),
             timing: JobTiming {
                 accepted: Instant::now(),
@@ -616,9 +1002,283 @@ fn restore_job(state: &mut SchedulerState, recovered: RecoveredJob) -> io::Resul
                 first_token: None,
                 recovered: true,
             },
+            generated_text: String::new(),
+            terminal: None,
+            admission_released: false,
         },
     );
     Ok(())
+}
+
+fn attach_existing(
+    state: &mut SchedulerState,
+    audit: &dyn AuditSink,
+    job_id: JobId,
+) -> Result<JobSubmission, SchedulerError> {
+    let (sender, events) = mpsc::channel();
+    if let Some(entry) = state.jobs.get_mut(&job_id) {
+        let current = entry.job.state();
+        let selection = entry.request.selection.clone();
+        let admission = entry.request.admission;
+        let authorization = entry.request.authorization.clone();
+        let _result = sender.send(ServerEvent::StateChanged {
+            job_id: job_id.get(),
+            from: None,
+            to: wire_state(current),
+        });
+        if matches!(
+            current,
+            JobState::Running | JobState::Completed | JobState::Failed
+        ) {
+            let _result = sender.send(ServerEvent::Evidence {
+                job_id: job_id.get(),
+                items: entry.request.evidence.clone(),
+                context: entry.request.evidence_context.clone(),
+            });
+            if !entry.generated_text.is_empty() {
+                let _result = sender.send(ServerEvent::Token {
+                    job_id: job_id.get(),
+                    text: entry.generated_text.clone(),
+                });
+            }
+        }
+        if let Some(terminal) = &entry.terminal {
+            let _result = sender.send(ServerEvent::Completion {
+                job_id: job_id.get(),
+                state: wire_state(current),
+                error: terminal.error.clone(),
+                answer: terminal.answer.clone(),
+                metrics: Box::new(terminal.metrics),
+            });
+        }
+        entry.events.push(sender);
+        return Ok(JobSubmission {
+            job_id,
+            selection,
+            events,
+            reused: true,
+            admission,
+            authorization,
+        });
+    }
+
+    let outcome = audit
+        .job_outcome(job_id.get())?
+        .ok_or(SchedulerError::UnknownJob(job_id))?;
+    terminal_submission(job_id, outcome, events, &sender)
+}
+
+fn terminal_submission(
+    job_id: JobId,
+    outcome: PersistedOutcome,
+    events: mpsc::Receiver<ServerEvent>,
+    sender: &mpsc::Sender<ServerEvent>,
+) -> Result<JobSubmission, SchedulerError> {
+    if !outcome.state.is_terminal() {
+        return Err(SchedulerError::UnknownJob(job_id));
+    }
+    let answer = outcome.generation.as_ref().and_then(|generation| {
+        if outcome.state != lawos_protocol::JobState::Completed || generation.rejection.is_some() {
+            return None;
+        }
+        Some(AnswerResult {
+            answer: generation.answer.clone()?,
+            verification: generation.verification.clone(),
+            finish_reason: generation.finish_reason,
+        })
+    });
+    let _result = sender.send(ServerEvent::StateChanged {
+        job_id: job_id.get(),
+        from: None,
+        to: outcome.state,
+    });
+    let _result = sender.send(ServerEvent::Completion {
+        job_id: job_id.get(),
+        state: outcome.state,
+        error: (outcome.state == lawos_protocol::JobState::Failed)
+            .then_some(outcome.detail)
+            .flatten(),
+        answer,
+        metrics: Box::new(outcome.metrics.unwrap_or_default()),
+    });
+    Ok(JobSubmission {
+        job_id,
+        selection: outcome.selection,
+        events,
+        reused: true,
+        admission: outcome.admission,
+        authorization: outcome.authorization,
+    })
+}
+
+fn request_fingerprint(request: &SubmissionRequest) -> Result<String, SchedulerError> {
+    let value = serde_json::json!({
+        "document_id": request.document_id,
+        "question": request.question,
+        "prompt_ids": request.prompt_ids,
+        "evidence": request.evidence,
+        "evidence_context": request.evidence_context,
+        "intent": request.intent,
+        "control": request.control,
+    });
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|error| SchedulerError::Audit(io::Error::other(error)))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+}
+
+fn validate_deadlines(control: &SubmissionControl, now: u64) -> Result<(), SchedulerError> {
+    if control.max_output_tokens == 0
+        || control
+            .queue_deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now)
+        || control
+            .execution_deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now)
+        || control
+            .queue_deadline_unix_ms
+            .zip(control.execution_deadline_unix_ms)
+            .is_some_and(|(queue, execution)| queue > execution)
+    {
+        return Err(SchedulerError::InvalidDeadline);
+    }
+    Ok(())
+}
+
+fn admission_estimate(request: &SubmissionRequest, config: &SchedulerConfig) -> AdmissionEstimate {
+    let prompt_tokens = u64::try_from(request.prompt_ids.len()).unwrap_or(u64::MAX);
+    let output_tokens = u64::from(request.control.max_output_tokens);
+    AdmissionEstimate {
+        prompt_tokens,
+        output_tokens,
+        memory_bytes: prompt_tokens
+            .saturating_add(output_tokens)
+            .saturating_mul(config.estimated_bytes_per_token),
+    }
+}
+
+fn release_admission(state: &mut SchedulerState, job_id: JobId) {
+    let Some(entry) = state.jobs.get_mut(&job_id) else {
+        return;
+    };
+    if entry.admission_released {
+        return;
+    }
+    entry.admission_released = true;
+    let tokens = entry
+        .request
+        .admission
+        .prompt_tokens
+        .saturating_add(entry.request.admission.output_tokens);
+    let memory = entry.request.admission.memory_bytes;
+    state.admitted_tokens = state.admitted_tokens.saturating_sub(tokens);
+    state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_sub(memory);
+}
+
+fn deadline_loop(shared: &Arc<Shared>) {
+    loop {
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        if state.shutting_down && shared.worker_stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let now = now_unix_ms();
+        let expired: Vec<_> = state
+            .jobs
+            .iter()
+            .filter_map(|(job_id, entry)| {
+                let reason = match entry.job.state() {
+                    JobState::Queued
+                        if entry
+                            .request
+                            .authorization
+                            .expires_unix_ms
+                            .is_some_and(|deadline| deadline <= now) =>
+                    {
+                        Some("authorization expired while queued")
+                    }
+                    JobState::Queued
+                        if entry
+                            .request
+                            .control
+                            .queue_deadline_unix_ms
+                            .is_some_and(|deadline| deadline <= now) =>
+                    {
+                        Some("queue deadline exceeded")
+                    }
+                    JobState::Running
+                        if entry
+                            .request
+                            .control
+                            .execution_deadline_unix_ms
+                            .is_some_and(|deadline| deadline <= now) =>
+                    {
+                        Some("execution deadline exceeded")
+                    }
+                    _ => None,
+                };
+                reason.map(|reason| (*job_id, reason.to_owned()))
+            })
+            .collect();
+        for (job_id, reason) in expired {
+            expire_job(&mut state, shared.audit.as_ref(), job_id, reason);
+        }
+        let Ok((next, _timeout)) = shared.ready.wait_timeout(state, Duration::from_millis(10))
+        else {
+            return;
+        };
+        drop(next);
+    }
+}
+
+fn expire_job(state: &mut SchedulerState, audit: &dyn AuditSink, job_id: JobId, reason: String) {
+    let Some(entry) = state.jobs.get(&job_id) else {
+        return;
+    };
+    let metrics = terminal_metrics(
+        entry,
+        InferenceMetrics::default(),
+        None,
+        None,
+        Instant::now(),
+    );
+    if transition_with_generation(
+        state,
+        audit,
+        job_id,
+        JobEvent::Fail,
+        Some(reason.clone()),
+        None,
+        Some(Box::new(metrics)),
+    )
+    .is_err()
+    {
+        return;
+    }
+    state.queue.retain(|queued| *queued != job_id);
+    if let Some(entry) = state.jobs.get_mut(&job_id) {
+        entry.cancellation.cancel();
+        entry.terminal = Some(TerminalSnapshot {
+            error: Some(reason.clone()),
+            answer: None,
+            metrics,
+        });
+        broadcast_event(
+            &entry.events,
+            &ServerEvent::Completion {
+                job_id: job_id.get(),
+                state: lawos_protocol::JobState::Failed,
+                error: Some(reason),
+                answer: None,
+                metrics: Box::new(metrics),
+            },
+        );
+    }
+    release_admission(state, job_id);
+}
+
+fn now_unix_ms() -> u64 {
+    u64::try_from(timestamp_unix_ms()).unwrap_or(u64::MAX)
 }
 
 fn worker_loop(shared: &Arc<Shared>) {
@@ -652,12 +1312,12 @@ fn worker_loop(shared: &Arc<Shared>) {
                 continue;
             };
             entry.timing.started = Some(Instant::now());
-            send_event(
+            broadcast_event(
                 &entry.events,
-                ServerEvent::Evidence {
+                &ServerEvent::Evidence {
                     job_id: job_id.get(),
                     items: entry.request.evidence.clone(),
-                    context: entry.request.evidence_context,
+                    context: entry.request.evidence_context.clone(),
                 },
             );
             (job_id, entry.request.clone(), entry.cancellation.clone())
@@ -761,12 +1421,17 @@ fn finish_job(shared: &Shared, job_id: JobId, outcome: TerminalOutcome) {
     {
         return;
     }
-    let Some(entry) = state.jobs.get(&job_id) else {
+    let Some(entry) = state.jobs.get_mut(&job_id) else {
         return;
     };
-    send_event(
+    entry.terminal = Some(TerminalSnapshot {
+        error: outcome.error.clone(),
+        answer: outcome.answer.clone(),
+        metrics,
+    });
+    broadcast_event(
         &entry.events,
-        ServerEvent::Completion {
+        &ServerEvent::Completion {
             job_id: job_id.get(),
             state: wire_state(entry.job.state()),
             error: outcome.error,
@@ -774,6 +1439,7 @@ fn finish_job(shared: &Shared, job_id: JobId, outcome: TerminalOutcome) {
             metrics: Box::new(metrics),
         },
     );
+    release_admission(&mut state, job_id);
 }
 
 fn emit_token(shared: &Shared, job_id: JobId, text: String) {
@@ -785,9 +1451,10 @@ fn emit_token(shared: &Shared, job_id: JobId, text: String) {
     };
     if entry.job.state() == JobState::Running {
         entry.timing.first_token.get_or_insert_with(Instant::now);
-        send_event(
+        entry.generated_text.push_str(&text);
+        broadcast_event(
             &entry.events,
-            ServerEvent::Token {
+            &ServerEvent::Token {
                 job_id: job_id.get(),
                 text,
             },
@@ -819,12 +1486,12 @@ fn terminal_metrics(
         .map(duration_micros);
     let pipeline_total_micros = entry
         .request
-        .client_metrics
+        .preparation_metrics
         .total_before_submit_micros
         .zip(daemon_total_micros)
-        .and_then(|(client, daemon)| client.checked_add(daemon));
+        .and_then(|(preparation, daemon)| preparation.checked_add(daemon));
     JobMetrics {
-        client: entry.request.client_metrics,
+        preparation: entry.request.preparation_metrics,
         queue_wait_micros,
         daemon_ttft_micros,
         worker_micros,
@@ -867,7 +1534,7 @@ fn evaluate_output(
         };
     }
 
-    let parsed = match EvidenceStructuredAnswer::parse(generated_text) {
+    let parsed = match EvidenceStructuredAnswer::parse_model_output(generated_text) {
         Ok(answer) => answer,
         Err(error) => {
             let rejection = format!("structured answer rejected: {error}");
@@ -878,8 +1545,7 @@ fn evaluate_output(
             };
         }
     };
-    let answer = wire_answer(&parsed);
-    generation.answer = Some(answer.clone());
+    let mut answer = wire_answer(&parsed);
 
     let excerpts: Vec<_> = request
         .evidence
@@ -902,13 +1568,54 @@ fn evaluate_output(
                 .into_iter()
                 .map(|(_, verdict)| wire_verdict(&verdict)),
         )
-        .map(|(citation, verdict)| CitationVerification { citation, verdict })
+        .map(|(mut citation, verdict)| {
+            let source = match verdict {
+                CitationVerdict::Supported { evidence_index } => {
+                    request.evidence.get(evidence_index).map(|item| {
+                        // Exact-quote recovery may have resolved a small
+                        // model's placeholder or a duplicated legal address.
+                        // Never expose that untrusted label as the citation.
+                        citation.section.clone_from(&item.address);
+                        if let Some(canonical_quote) =
+                            canonical_excerpt_quote(&item.text, &citation.quote)
+                        {
+                            citation.quote = canonical_quote;
+                        }
+                        citation_source(&request.document_id, item)
+                    })
+                }
+                _ => None,
+            };
+            CitationVerification {
+                citation,
+                verdict,
+                source,
+            }
+        })
         .collect();
+    answer.citations = verification
+        .iter()
+        .map(|item| item.citation.clone())
+        .collect();
+    generation.answer = Some(answer.clone());
     generation.verification.clone_from(&verification);
 
-    let rejection = policy_rejection(&answer, request.evidence_context, &verification);
-
-    if let Some(rejection) = rejection {
+    let rejection = policy_rejection(&answer, &request.evidence_context, &verification);
+    if rejection.is_some()
+        && status_is_unlicensed(&answer, &request.evidence_context, &verification)
+    {
+        // A syntactically valid model response that overclaims the evidence is
+        // not an inference-system failure. Return the only answer licensed by
+        // every such context: an explicit refusal. The raw generation remains
+        // in `generated_text` for audit and model-quality analysis.
+        answer = StructuredAnswer {
+            status: AnswerStatus::InsufficientEvidence,
+            answer: None,
+            citations: Vec::new(),
+        };
+        generation.answer = Some(answer.clone());
+        generation.verification.clear();
+    } else if let Some(rejection) = rejection {
         generation.rejection = Some(rejection.clone());
         return OutputEvaluation {
             generation,
@@ -916,13 +1623,40 @@ fn evaluate_output(
         };
     }
 
+    let result_verification = generation.verification.clone();
     OutputEvaluation {
         generation,
         answer: Ok(AnswerResult {
             answer,
-            verification,
+            verification: result_verification,
             finish_reason,
         }),
+    }
+}
+
+fn status_is_unlicensed(
+    answer: &StructuredAnswer,
+    context: &EvidenceContext,
+    verification: &[CitationVerification],
+) -> bool {
+    match answer.status {
+        AnswerStatus::Answered => {
+            context.coverage == EvidenceCoverage::Insufficient
+                || context.requires_review
+                || verification.iter().any(|item| {
+                    matches!(
+                        item.verdict,
+                        CitationVerdict::Supported { evidence_index }
+                            if context.qualifier_review_indices.contains(&evidence_index)
+                    )
+                })
+        }
+        AnswerStatus::NotPresent => {
+            context.coverage != EvidenceCoverage::Exhaustive
+                || context.requires_review
+                || !context.qualifier_review_indices.is_empty()
+        }
+        AnswerStatus::InsufficientEvidence => false,
     }
 }
 
@@ -940,7 +1674,7 @@ const fn unfinished_rejection(reason: GenerationFinishReason) -> Option<&'static
 
 fn policy_rejection(
     answer: &StructuredAnswer,
-    context: EvidenceContext,
+    context: &EvidenceContext,
     verification: &[CitationVerification],
 ) -> Option<String> {
     match answer.status {
@@ -948,7 +1682,18 @@ fn policy_rejection(
             Some("answered output is not licensed by insufficient evidence coverage".to_owned())
         }
         AnswerStatus::Answered if context.requires_review => {
-            Some("answered output requires review because evidence may omit a qualifier".to_owned())
+            Some("answered output requires review because evidence coverage is unsafe".to_owned())
+        }
+        AnswerStatus::Answered
+            if verification.iter().any(|item| {
+                matches!(
+                    item.verdict,
+                    CitationVerdict::Supported { evidence_index }
+                        if context.qualifier_review_indices.contains(&evidence_index)
+                )
+            }) =>
+        {
+            Some("answered output cites evidence that may omit a qualifier".to_owned())
         }
         AnswerStatus::Answered if verification.iter().any(|item| !item.verdict.is_supported()) => {
             Some("one or more answer citations are unsupported by emitted evidence".to_owned())
@@ -956,7 +1701,9 @@ fn policy_rejection(
         AnswerStatus::NotPresent if context.coverage != EvidenceCoverage::Exhaustive => {
             Some("not_present requires exhaustive evidence coverage".to_owned())
         }
-        AnswerStatus::NotPresent if context.requires_review => {
+        AnswerStatus::NotPresent
+            if context.requires_review || !context.qualifier_review_indices.is_empty() =>
+        {
             Some("not_present is unsafe while evidence requires review".to_owned())
         }
         AnswerStatus::Answered | AnswerStatus::InsufficientEvidence | AnswerStatus::NotPresent => {
@@ -972,6 +1719,7 @@ fn wire_answer(answer: &EvidenceStructuredAnswer) -> StructuredAnswer {
             EvidenceAnswerStatus::InsufficientEvidence => AnswerStatus::InsufficientEvidence,
             EvidenceAnswerStatus::NotPresent => AnswerStatus::NotPresent,
         },
+        answer: answer.answer.clone(),
         citations: answer
             .citations
             .iter()
@@ -980,6 +1728,22 @@ fn wire_answer(answer: &EvidenceStructuredAnswer) -> StructuredAnswer {
                 quote: citation.quote.clone(),
             })
             .collect(),
+    }
+}
+
+fn citation_source(document_id: &DocumentId, item: &EvidenceItem) -> CitationSource {
+    let node_id = format!(
+        "{}:node:{}:{}:{}",
+        document_id.0, item.raw_start, item.raw_end, item.address
+    );
+    CitationSource {
+        document_id: document_id.clone(),
+        span_id: format!("{node_id}:span:{}-{}", item.raw_start, item.raw_end),
+        node_id,
+        raw_start: item.raw_start,
+        raw_end: item.raw_end,
+        page: None,
+        pdf_rect: None,
     }
 }
 
@@ -1045,9 +1809,9 @@ fn transition_with_generation(
         .get_mut(&job_id)
         .ok_or(SchedulerError::UnknownJob(job_id))?;
     entry.job = candidate;
-    send_event(
+    broadcast_event(
         &entry.events,
-        ServerEvent::StateChanged {
+        &ServerEvent::StateChanged {
             job_id: job_id.get(),
             from: Some(wire_state(change.from)),
             to: wire_state(change.to),
@@ -1087,8 +1851,10 @@ fn record_audit(
     Ok(())
 }
 
-fn send_event(sender: &mpsc::Sender<ServerEvent>, event: ServerEvent) {
-    let _result = sender.send(event);
+fn broadcast_event(senders: &[mpsc::Sender<ServerEvent>], event: &ServerEvent) {
+    for sender in senders {
+        let _result = sender.send(event.clone());
+    }
 }
 
 const fn wire_state(state: JobState) -> lawos_protocol::JobState {

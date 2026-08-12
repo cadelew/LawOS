@@ -7,13 +7,14 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lawos_protocol::{
-    CitationVerification, ClientMetrics, EvidenceContext, EvidenceItem, ExecutionSelection,
-    GenerationFinishReason, JobMetrics, JobState, StructuredAnswer,
+    AdmissionEstimate, AuthorizationSnapshot, CitationVerification, DocumentId, EvidenceContext,
+    EvidenceItem, ExecutionSelection, GenerationFinishReason, JobMetrics, JobState,
+    PreparationMetrics, StructuredAnswer, SubmissionControl, WorkerCapabilities,
 };
 use serde::{Deserialize, Serialize};
 
 /// Audit schema used by the first complete request lifecycle.
-pub const AUDIT_SCHEMA_VERSION: u16 = 4;
+pub const AUDIT_SCHEMA_VERSION: u16 = 5;
 
 /// One durable lifecycle record.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -60,6 +61,9 @@ pub struct PersistedGeneration {
 /// Complete authorized request retained while a job may need recovery.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PersistedRequest {
+    /// Immutable source identity used in verified citation locators.
+    #[serde(default)]
+    pub document_id: DocumentId,
     /// User question.
     pub question: String,
     /// Canonical prompt token IDs.
@@ -69,11 +73,73 @@ pub struct PersistedRequest {
     /// Coverage and review constraints that govern answer validation.
     #[serde(default)]
     pub evidence_context: EvidenceContext,
-    /// Client-owned retrieval and prompt construction timings.
-    #[serde(default)]
-    pub client_metrics: ClientMetrics,
+    /// Daemon-owned retrieval and prompt construction timings.
+    #[serde(default, alias = "client_metrics")]
+    pub preparation_metrics: PreparationMetrics,
     /// Exact authorized execution selection.
     pub selection: ExecutionSelection,
+    /// Durable client lifecycle controls.
+    #[serde(default)]
+    pub control: SubmissionControl,
+    /// Daemon-owned resource reservation.
+    #[serde(default)]
+    pub admission: AdmissionEstimate,
+    /// Immutable capability grant captured at admission.
+    #[serde(default = "legacy_authorization")]
+    pub authorization: AuthorizationSnapshot,
+}
+
+fn legacy_authorization() -> AuthorizationSnapshot {
+    AuthorizationSnapshot {
+        capability: lawos_protocol::CapabilityHandle::new("legacy-unknown"),
+        registry_revision: "legacy-unknown".to_owned(),
+        authorized_unix_ms: 0,
+        expires_unix_ms: None,
+    }
+}
+
+/// Durable mapping from a logical client submission to its daemon job.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableIdempotency {
+    /// Opaque client key.
+    pub key: String,
+    /// Hash of all behavior-affecting request fields.
+    pub request_fingerprint: String,
+    /// Existing daemon job.
+    pub job_id: u64,
+}
+
+/// Result of atomically claiming an idempotency key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubmissionClaim {
+    /// The supplied request and creation audit were committed.
+    Created,
+    /// The key was already committed for this job and fingerprint.
+    Existing {
+        /// Existing daemon job ID.
+        job_id: u64,
+        /// Fingerprint originally committed for the key.
+        request_fingerprint: String,
+    },
+}
+
+/// Durable terminal data used to answer idempotent resubmissions after restart.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedOutcome {
+    /// Terminal job state.
+    pub state: JobState,
+    /// Exact original routing decision.
+    pub selection: ExecutionSelection,
+    /// Persisted generation, when worker execution produced one.
+    pub generation: Option<PersistedGeneration>,
+    /// Terminal measurements.
+    pub metrics: Option<JobMetrics>,
+    /// Sanitized terminal diagnostic.
+    pub detail: Option<String>,
+    /// Original resource reservation.
+    pub admission: AdmissionEstimate,
+    /// Original authorization snapshot.
+    pub authorization: AuthorizationSnapshot,
 }
 
 /// One non-terminal job reconstructed during daemon startup.
@@ -96,6 +162,8 @@ pub struct AuditSnapshot {
     pub next_sequence: u64,
     /// Non-terminal jobs that need replay or reconciliation.
     pub recoverable_jobs: Vec<RecoveredJob>,
+    /// All durable idempotency claims, including terminal jobs.
+    pub idempotency: Vec<DurableIdempotency>,
 }
 
 impl Default for AuditSnapshot {
@@ -104,12 +172,22 @@ impl Default for AuditSnapshot {
             next_job_id: 1,
             next_sequence: 1,
             recoverable_jobs: Vec::new(),
+            idempotency: Vec::new(),
         }
     }
 }
 
 /// Destination for ordered audit records.
 pub trait AuditSink: Send + Sync {
+    /// Persists the latest worker capability handshake or load failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the status cannot be committed.
+    fn record_worker_status(&self, _capabilities: &WorkerCapabilities) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Persists one record before the corresponding state is made visible.
     ///
     /// # Errors
@@ -126,6 +204,26 @@ pub trait AuditSink: Send + Sync {
     /// Returns an I/O error when recovery data cannot be persisted.
     fn store_request(&self, _job_id: u64, _request: &PersistedRequest) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Atomically claims an idempotency key with request storage and creation audit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the durable transaction cannot commit.
+    fn claim_submission(
+        &self,
+        _key: &str,
+        _request_fingerprint: &str,
+        job_id: u64,
+        request: &PersistedRequest,
+        create: &AuditRecord,
+        queue: &AuditRecord,
+    ) -> io::Result<SubmissionClaim> {
+        self.store_request(job_id, request)?;
+        self.record(create)?;
+        self.record(queue)?;
+        Ok(SubmissionClaim::Created)
     }
 
     /// Loads durable counters and non-terminal work during daemon startup.
@@ -161,6 +259,15 @@ pub trait AuditSink: Send + Sync {
     ///
     /// Returns an I/O error when persistent metrics cannot be queried or decoded.
     fn job_metrics(&self, _job_id: u64) -> io::Result<Option<JobMetrics>> {
+        Ok(None)
+    }
+
+    /// Loads a terminal result for reconnecting idempotent clients.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when durable state cannot be queried or decoded.
+    fn job_outcome(&self, _job_id: u64) -> io::Result<Option<PersistedOutcome>> {
         Ok(None)
     }
 }

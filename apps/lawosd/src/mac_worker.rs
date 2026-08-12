@@ -3,60 +3,67 @@
 use std::path::Path;
 use std::process::Command;
 use std::str;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use lawos_protocol::{InferenceMetrics, ModelHandle};
-use lawrt_mac::{FinishReason, GenerateOptions, Generation, MacWorker};
-use lawtoken::LawTokenizer;
+use lawos_protocol::{InferenceMetrics, SelectedModel, WorkerCapabilities};
+use lawrt_mac::{
+    FinishReason, GenerateOptions, Generation, MacSession, MacWorker, PromptCachePolicy,
+};
+use lawtoken::{LawTokenizer, TokenizerAbi};
+use sha2::{Digest, Sha256};
 
 use crate::scheduler::{
-    CancellationToken, ExecutionRequest, InferenceWorker, WorkerError, WorkerFinishReason,
-    WorkerOutput,
+    CancellationToken, ExecutionRequest, WorkerError, WorkerFinishReason, WorkerOutput,
 };
 
 /// A single loaded llama.cpp/Metal model exposed through the daemon contract.
-pub struct LawrtMacInferenceWorker {
-    runtime: Mutex<MacWorker>,
+pub struct LawrtMacInferenceWorker<'model> {
+    runtime: MacSession<'model>,
     tokenizer: LawTokenizer,
-    model_handle: ModelHandle,
+    model: SelectedModel,
+    tokenizer_abi: String,
     options: GenerateOptions,
     model_load_micros: u64,
 }
 
-impl LawrtMacInferenceWorker {
-    /// Loads one pinned GGUF model and its canonical tokenizer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when either artifact cannot be loaded.
-    pub fn load(
-        model_path: &Path,
-        tokenizer_path: &Path,
-        model_handle: ModelHandle,
-        options: GenerateOptions,
-    ) -> anyhow::Result<Self> {
-        let load_started = Instant::now();
-        let runtime = MacWorker::load(model_path)?;
-        let model_load_micros = duration_micros(load_started.elapsed());
-        Ok(Self {
-            runtime: Mutex::new(runtime),
-            tokenizer: LawTokenizer::load(tokenizer_path)?,
-            model_handle,
-            options,
-            model_load_micros,
-        })
+impl LawrtMacInferenceWorker<'_> {
+    pub(crate) fn capabilities(&self) -> WorkerCapabilities {
+        WorkerCapabilities {
+            model: self.model.clone(),
+            context_capacity: u64::from(self.options.context_size),
+            tokenizer_abi: self.tokenizer_abi.clone(),
+            cancellation: true,
+            adapters: false,
+            telemetry: [
+                "model_load_micros",
+                "prompt_tokens",
+                "prompt_tokens_reused",
+                "prompt_tokens_evaluated",
+                "prompt_cache_hit",
+                "prompt_cache_session_hit",
+                "prompt_cache_enabled",
+                "prompt_cache_evictions",
+                "prompt_cache_resident_sessions",
+                "generated_tokens",
+                "prefill_micros",
+                "ttft_micros",
+                "decode_micros",
+                "resident_memory_bytes",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            load_failure: None,
+        }
     }
-}
 
-impl InferenceWorker for LawrtMacInferenceWorker {
-    fn execute(
-        &self,
+    pub(crate) fn execute(
+        &mut self,
         request: &ExecutionRequest,
         cancellation: &CancellationToken,
         emit: &mut dyn FnMut(String),
     ) -> Result<WorkerOutput, WorkerError> {
-        if request.selection.model.handle != self.model_handle {
+        if request.selection.model.handle != self.model.handle {
             return Err(WorkerError::new(format!(
                 "selected model {} is not mounted by this worker",
                 request.selection.model.handle.0
@@ -68,19 +75,17 @@ impl InferenceWorker for LawrtMacInferenceWorker {
             ));
         }
 
-        let runtime = self
-            .runtime
-            .lock()
-            .map_err(|_| WorkerError::new("lawrt-mac worker lock poisoned"))?;
         let mut text = Utf8TokenStream::default();
         let base_metrics = InferenceMetrics {
             model_load_micros: Some(self.model_load_micros),
             prompt_tokens: Some(u64::try_from(request.prompt_ids.len()).unwrap_or(u64::MAX)),
             ..InferenceMetrics::default()
         };
-        let generation = runtime
-            .generate_streaming(
+        let generation = self
+            .runtime
+            .generate_streaming_document_cached(
                 &request.prompt_ids,
+                Some(&document_session_key(request, &self.tokenizer_abi)),
                 &self.options,
                 || cancellation.is_cancelled(),
                 |_, bytes| text.push(bytes, emit),
@@ -89,7 +94,11 @@ impl InferenceWorker for LawrtMacInferenceWorker {
                 WorkerError::new(format!("lawrt-mac generation failed: {error}"))
                     .with_metrics(base_metrics)
             })?;
-        let metrics = generation_metrics(&generation, self.model_load_micros);
+        let metrics = generation_metrics(
+            &generation,
+            self.model_load_micros,
+            self.options.prompt_cache_policy,
+        );
 
         if generation.finish == FinishReason::Cancelled {
             return Ok(WorkerOutput {
@@ -121,10 +130,103 @@ impl InferenceWorker for LawrtMacInferenceWorker {
     }
 }
 
-fn generation_metrics(generation: &Generation, model_load_micros: u64) -> InferenceMetrics {
+fn document_session_key(request: &ExecutionRequest, tokenizer_abi: &str) -> String {
+    let workflow = match request.selection.workflow {
+        lawos_protocol::Workflow::ContractQa => "contract-qa",
+        lawos_protocol::Workflow::ClauseExtraction => "clause-extraction",
+        lawos_protocol::Workflow::ContractSynthesis => "contract-synthesis",
+    };
+    document_session_key_parts(
+        request.selection.model.handle.as_str(),
+        tokenizer_abi,
+        &request.document_id.0,
+        workflow,
+        request
+            .selection
+            .adapter
+            .as_ref()
+            .map(|adapter| adapter.handle.as_str()),
+    )
+}
+
+fn document_session_key_parts(
+    model: &str,
+    tokenizer_abi: &str,
+    document_id: &str,
+    workflow: &str,
+    adapter: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lawos.prompt-cache.document-session.v1\0");
+    hasher.update(model.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(tokenizer_abi.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(document_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(workflow.as_bytes());
+    if let Some(adapter) = adapter {
+        hasher.update(b"\0adapter\0");
+        hasher.update(adapter.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut digest, byte| {
+            use std::fmt::Write as _;
+            write!(digest, "{byte:02x}").unwrap_or_else(|_| unreachable!());
+            digest
+        })
+}
+
+/// Load a model and keep its borrowed persistent context alive while `run`
+/// serves the single-threaded worker-process loop.
+pub(crate) fn with_loaded_worker<T>(
+    model_path: &Path,
+    tokenizer_path: &Path,
+    model: SelectedModel,
+    options: GenerateOptions,
+    run: impl FnOnce(&mut LawrtMacInferenceWorker<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let load_started = Instant::now();
+    let runtime = MacWorker::load(model_path)?;
+    let model_load_micros = duration_micros(load_started.elapsed());
+    let tokenizer_abi = TokenizerAbi::from_file(tokenizer_path)?.hash;
+    let session = runtime.session(&options)?;
+    let mut worker = LawrtMacInferenceWorker {
+        runtime: session,
+        tokenizer: LawTokenizer::load(tokenizer_path)?,
+        model,
+        tokenizer_abi,
+        options,
+        model_load_micros,
+    };
+    run(&mut worker)
+}
+
+fn generation_metrics(
+    generation: &Generation,
+    model_load_micros: u64,
+    prompt_cache_policy: PromptCachePolicy,
+) -> InferenceMetrics {
     InferenceMetrics {
         model_load_micros: Some(model_load_micros),
         prompt_tokens: Some(u64::try_from(generation.prompt_tokens).unwrap_or(u64::MAX)),
+        prompt_tokens_reused: Some(
+            u64::try_from(generation.reused_prompt_tokens).unwrap_or(u64::MAX),
+        ),
+        prompt_tokens_evaluated: Some(
+            u64::try_from(generation.evaluated_prompt_tokens).unwrap_or(u64::MAX),
+        ),
+        prompt_cache_hit: Some(generation.reused_prompt_tokens > 0),
+        prompt_cache_session_hit: Some(generation.prompt_cache_session_hit),
+        prompt_cache_enabled: Some(prompt_cache_policy != PromptCachePolicy::Disabled),
+        prompt_cache_evictions: Some(
+            u64::try_from(generation.prompt_cache_evictions).unwrap_or(u64::MAX),
+        ),
+        prompt_cache_resident_sessions: Some(
+            u64::try_from(generation.prompt_cache_resident_sessions).unwrap_or(u64::MAX),
+        ),
         generated_tokens: Some(u64::try_from(generation.ids.len()).unwrap_or(u64::MAX)),
         prefill_micros: Some(duration_micros(generation.timings.prefill)),
         ttft_micros: generation.timings.time_to_first_token.map(duration_micros),
@@ -207,7 +309,11 @@ impl Utf8TokenStream {
 
 #[cfg(test)]
 mod tests {
-    use super::Utf8TokenStream;
+    use std::time::Duration;
+
+    use lawrt_mac::{FinishReason, Generation, GenerationTimings, PromptCachePolicy};
+
+    use super::{Utf8TokenStream, document_session_key_parts, generation_metrics};
 
     #[test]
     fn utf8_stream_holds_incomplete_scalars_across_tokens() {
@@ -239,5 +345,49 @@ mod tests {
             .push(&[0xff], &mut |_| {})
             .expect_err("invalid UTF-8 must fail");
         assert!(error.to_string().contains("invalid UTF-8"));
+    }
+
+    #[test]
+    fn generation_metrics_record_cache_policy_and_reuse() {
+        let generation = Generation {
+            ids: vec![7],
+            finish: FinishReason::MaxTokens,
+            prompt_tokens: 10,
+            reused_prompt_tokens: 8,
+            evaluated_prompt_tokens: 2,
+            prompt_cache_session_hit: true,
+            prompt_cache_evictions: 1,
+            prompt_cache_resident_sessions: 2,
+            timings: GenerationTimings {
+                prefill: Duration::from_micros(12),
+                time_to_first_token: Some(Duration::from_micros(18)),
+                decode: Duration::from_micros(9),
+            },
+        };
+        let enabled = generation_metrics(&generation, 5, PromptCachePolicy::SinglePrefix);
+        assert_eq!(enabled.prompt_cache_enabled, Some(true));
+        assert_eq!(enabled.prompt_cache_hit, Some(true));
+        assert_eq!(enabled.prompt_cache_session_hit, Some(true));
+        assert_eq!(enabled.prompt_cache_evictions, Some(1));
+        assert_eq!(enabled.prompt_cache_resident_sessions, Some(2));
+        assert_eq!(enabled.prompt_tokens_reused, Some(8));
+        assert_eq!(enabled.prompt_tokens_evaluated, Some(2));
+
+        let disabled = generation_metrics(&generation, 5, PromptCachePolicy::Disabled);
+        assert_eq!(disabled.prompt_cache_enabled, Some(false));
+    }
+
+    #[test]
+    fn document_session_keys_isolate_execution_abis_and_documents() {
+        let key = document_session_key_parts("model-a", "tokenizer-a", "doc-a", "qa", None);
+        for changed in [
+            document_session_key_parts("model-b", "tokenizer-a", "doc-a", "qa", None),
+            document_session_key_parts("model-a", "tokenizer-b", "doc-a", "qa", None),
+            document_session_key_parts("model-a", "tokenizer-a", "doc-b", "qa", None),
+            document_session_key_parts("model-a", "tokenizer-a", "doc-a", "synthesis", None),
+            document_session_key_parts("model-a", "tokenizer-a", "doc-a", "qa", Some("adapter-a")),
+        ] {
+            assert_ne!(key, changed);
+        }
     }
 }

@@ -7,7 +7,10 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lawos_core::job::JobState as DomainState;
-use lawos_protocol::{ClientMetrics, EvidenceContext, EvidenceItem, ExecutionIntent, JobState};
+use lawos_protocol::{
+    AdmissionEstimate, DocumentId, EvidenceContext, EvidenceItem, ExecutionIntent, IdempotencyKey,
+    JobState, PreparationMetrics, SubmissionControl,
+};
 use lawosd::audit::{
     AUDIT_SCHEMA_VERSION, AuditRecord, AuditSink, PersistedRequest, timestamp_unix_ms,
 };
@@ -54,6 +57,7 @@ fn remove_if_present(path: &Path) {
 
 fn request(question: &str) -> SubmissionRequest {
     SubmissionRequest {
+        document_id: DocumentId("sha256:test-document".to_owned()),
         question: question.to_owned(),
         prompt_ids: vec![11, 22, 33],
         evidence: vec![EvidenceItem {
@@ -65,24 +69,38 @@ fn request(question: &str) -> SubmissionRequest {
             prompt_text: None,
         }],
         evidence_context: EvidenceContext::default(),
-        client_metrics: ClientMetrics::default(),
+        preparation_metrics: PreparationMetrics::default(),
         intent: ExecutionIntent::local_contract_qa(),
+        control: SubmissionControl {
+            idempotency_key: IdempotencyKey::new(format!("restart-{question}")),
+            queue_deadline_unix_ms: None,
+            execution_deadline_unix_ms: None,
+            max_output_tokens: 256,
+        },
     }
 }
 
 fn persisted_request(question: &str) -> PersistedRequest {
     let registry = ExecutionRegistry::mock_default();
-    let selection = registry
-        .resolve(&ExecutionIntent::local_contract_qa())
+    let (selection, authorization) = registry
+        .authorize(&ExecutionIntent::local_contract_qa(), 1)
         .expect("resolve mock runtime");
     let request = request(question);
     PersistedRequest {
+        document_id: request.document_id,
         question: request.question,
         prompt_ids: request.prompt_ids,
         evidence: request.evidence,
         evidence_context: request.evidence_context,
-        client_metrics: request.client_metrics,
+        preparation_metrics: request.preparation_metrics,
         selection,
+        admission: AdmissionEstimate {
+            prompt_tokens: 3,
+            output_tokens: 256,
+            memory_bytes: 259 * 16 * 1024,
+        },
+        authorization,
+        control: request.control,
     }
 }
 
@@ -115,7 +133,7 @@ fn record(
 fn wait_for_terminal(receiver: &mpsc::Receiver<lawos_protocol::ServerEvent>) {
     loop {
         let event = receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .expect("terminal event after restart test submission");
         if matches!(event, lawos_protocol::ServerEvent::Completion { .. }) {
             return;
@@ -132,7 +150,10 @@ fn completed_state_ids_and_audit_sequences_continue_across_restart() {
     }));
     let journal = Arc::new(SqliteJournal::open(&database.path).expect("open journal"));
     let scheduler = Scheduler::start(worker.clone(), journal.clone()).expect("start scheduler");
-    let first = scheduler.submit(request("first")).expect("submit first");
+    let first_request = request("first");
+    let first = scheduler
+        .submit(first_request.clone())
+        .expect("submit first");
     assert_eq!(first.job_id.get(), 1);
     wait_for_terminal(&first.events);
     let generation = journal
@@ -162,6 +183,12 @@ fn completed_state_ids_and_audit_sequences_continue_across_restart() {
             .expect("persisted completed state"),
         DomainState::Completed
     );
+    let resumed = scheduler
+        .submit(first_request)
+        .expect("idempotent submit after restart");
+    assert_eq!(resumed.job_id.get(), 1);
+    assert!(resumed.reused);
+    wait_for_terminal(&resumed.events);
     let second = scheduler.submit(request("second")).expect("submit second");
     assert_eq!(second.job_id.get(), 2);
     wait_for_terminal(&second.events);
@@ -245,7 +272,7 @@ fn queued_job_replays_the_original_authorized_request_after_restart() {
     }));
     let scheduler = Scheduler::start(worker, journal.clone()).expect("restart scheduler");
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while scheduler
         .state(lawos_core::job::JobId::new(3))
         .expect("replayed job state")

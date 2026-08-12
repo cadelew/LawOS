@@ -9,10 +9,11 @@ use std::fs;
 use std::path::Path;
 
 use lawos_protocol::{
-    AdapterHandle, AdapterRequest, CapabilityHandle, ExecutionIntent, ExecutionSelection,
-    ModelHandle, SelectedAdapter, SelectedModel, Workflow,
+    AdapterHandle, AdapterRequest, AuthorizationSnapshot, CapabilityHandle, ExecutionIntent,
+    ExecutionSelection, ModelHandle, SelectedAdapter, SelectedModel, WorkerCapabilities, Workflow,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// One mounted model revision visible to routing policy.
@@ -29,6 +30,12 @@ pub struct ModelManifest {
     pub priority: i32,
     /// Workflows this revision has been validated to execute.
     pub workflows: BTreeSet<Workflow>,
+    /// Required minimum context capacity, when pinned by the package manifest.
+    #[serde(default)]
+    pub context_capacity: Option<u64>,
+    /// Required semantic tokenizer ABI, when pinned by the package manifest.
+    #[serde(default)]
+    pub tokenizer_abi: Option<String>,
 }
 
 /// One mounted runtime `LoRA` revision visible to routing policy.
@@ -59,6 +66,9 @@ pub struct CapabilityManifest {
     /// Adapter revisions this capability may execute.
     #[serde(default)]
     pub allowed_adapters: BTreeSet<AdapterHandle>,
+    /// Absolute Unix-millisecond expiration for this grant.
+    #[serde(default)]
+    pub expires_unix_ms: Option<u64>,
 }
 
 /// Versioned daemon registry persisted as JSON.
@@ -147,6 +157,17 @@ pub enum RegistryError {
         /// Model selected for this request.
         actual: String,
     },
+    /// The capability grant has expired.
+    #[error("capability {capability} expired at Unix millisecond {expires_unix_ms}")]
+    ExpiredCapability {
+        /// Expired capability handle.
+        capability: String,
+        /// Registry-pinned expiration instant.
+        expires_unix_ms: u64,
+    },
+    /// The worker's startup handshake does not match the selected package.
+    #[error("worker capability negotiation failed: {0}")]
+    WorkerCapability(String),
 }
 
 /// Validated, deterministic in-memory registry.
@@ -155,9 +176,20 @@ pub struct ExecutionRegistry {
     models: BTreeMap<ModelHandle, ModelManifest>,
     adapters: BTreeMap<AdapterHandle, AdapterManifest>,
     capabilities: BTreeMap<CapabilityHandle, CapabilityManifest>,
+    revision: String,
 }
 
 impl ExecutionRegistry {
+    /// Returns the public identity for one registered model handle.
+    #[must_use]
+    pub fn model_identity(&self, handle: &ModelHandle) -> Option<SelectedModel> {
+        self.models.get(handle).map(|model| SelectedModel {
+            handle: model.handle.clone(),
+            model_id: model.model_id.clone(),
+            revision: model.revision.clone(),
+        })
+    }
+
     /// Loads and validates a JSON registry manifest.
     ///
     /// # Errors
@@ -179,6 +211,7 @@ impl ExecutionRegistry {
             return Err(RegistryError::UnsupportedSchema(manifest.schema_version));
         }
 
+        let revision = registry_revision(&manifest);
         let mut models = BTreeMap::new();
         for model in manifest.models {
             let handle = model.handle.clone();
@@ -241,6 +274,7 @@ impl ExecutionRegistry {
             models,
             adapters,
             capabilities,
+            revision,
         })
     }
 
@@ -264,12 +298,15 @@ impl ExecutionRegistry {
                 revision: "1".to_owned(),
                 priority: 0,
                 workflows: [Workflow::ContractQa].into_iter().collect(),
+                context_capacity: Some(8_192),
+                tokenizer_abi: Some("mock-tokenizer-v1".to_owned()),
             }],
             adapters: Vec::new(),
             capabilities: vec![CapabilityManifest {
                 handle: CapabilityHandle::new("local-contract-reader"),
                 allowed_models: [model_handle].into_iter().collect(),
                 allowed_adapters: BTreeSet::new(),
+                expires_unix_ms: None,
             }],
         })
         .expect("built-in registry must be valid")
@@ -286,14 +323,37 @@ impl ExecutionRegistry {
     /// Rejects unknown handles, unauthorized artifacts, workflow mismatches,
     /// and adapters built for a different exact model revision.
     pub fn resolve(&self, intent: &ExecutionIntent) -> Result<ExecutionSelection, RegistryError> {
+        self.authorize(intent, now_unix_ms())
+            .map(|(selection, _)| selection)
+    }
+
+    /// Resolves a request and freezes the capability grant used for dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a routing error or rejects an already-expired capability.
+    pub fn authorize(
+        &self,
+        intent: &ExecutionIntent,
+        authorized_unix_ms: u64,
+    ) -> Result<(ExecutionSelection, AuthorizationSnapshot), RegistryError> {
         let capability = self
             .capabilities
             .get(&intent.capability)
             .ok_or_else(|| RegistryError::UnknownCapability(intent.capability.0.clone()))?;
+        if capability
+            .expires_unix_ms
+            .is_some_and(|expires| expires <= authorized_unix_ms)
+        {
+            return Err(RegistryError::ExpiredCapability {
+                capability: capability.handle.0.clone(),
+                expires_unix_ms: capability.expires_unix_ms.unwrap_or_default(),
+            });
+        }
         let model = self.resolve_model(intent, capability)?;
         let adapter = self.resolve_adapter(intent, capability, model)?;
 
-        Ok(ExecutionSelection {
+        let selection = ExecutionSelection {
             capability: intent.capability.clone(),
             workflow: intent.workflow,
             model: SelectedModel {
@@ -306,7 +366,69 @@ impl ExecutionRegistry {
                 adapter_id: adapter.adapter_id.clone(),
                 revision: adapter.revision.clone(),
             }),
-        })
+        };
+        let snapshot = AuthorizationSnapshot {
+            capability: capability.handle.clone(),
+            registry_revision: self.revision.clone(),
+            authorized_unix_ms,
+            expires_unix_ms: capability.expires_unix_ms,
+        };
+        Ok((selection, snapshot))
+    }
+
+    /// Checks the worker handshake against the exact selected model package.
+    ///
+    /// # Errors
+    ///
+    /// Rejects model, context, tokenizer, adapter, cancellation, or load mismatches.
+    pub fn negotiate(
+        &self,
+        selection: &ExecutionSelection,
+        worker: &WorkerCapabilities,
+    ) -> Result<(), RegistryError> {
+        if let Some(failure) = &worker.load_failure {
+            return Err(RegistryError::WorkerCapability(failure.clone()));
+        }
+        if worker.model != selection.model {
+            return Err(RegistryError::WorkerCapability(format!(
+                "worker serves {}, request selected {}",
+                worker.model.handle.0, selection.model.handle.0
+            )));
+        }
+        let model = self
+            .models
+            .get(&selection.model.handle)
+            .ok_or_else(|| RegistryError::UnknownModel(selection.model.handle.0.clone()))?;
+        if model
+            .context_capacity
+            .is_some_and(|required| worker.context_capacity < required)
+        {
+            return Err(RegistryError::WorkerCapability(format!(
+                "context capacity {} is below required {}",
+                worker.context_capacity,
+                model.context_capacity.unwrap_or_default()
+            )));
+        }
+        if model
+            .tokenizer_abi
+            .as_ref()
+            .is_some_and(|expected| expected != &worker.tokenizer_abi)
+        {
+            return Err(RegistryError::WorkerCapability(
+                "tokenizer ABI does not match the model package".to_owned(),
+            ));
+        }
+        if selection.adapter.is_some() && !worker.adapters {
+            return Err(RegistryError::WorkerCapability(
+                "selected adapter is unsupported by the worker".to_owned(),
+            ));
+        }
+        if !worker.cancellation {
+            return Err(RegistryError::WorkerCapability(
+                "worker does not implement cancellation".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn resolve_model(
@@ -409,6 +531,21 @@ impl ExecutionRegistry {
     }
 }
 
+fn registry_revision(manifest: &RegistryManifest) -> String {
+    let bytes = serde_json::to_vec(manifest).unwrap_or_default();
+    let digest = Sha256::digest(bytes);
+    format!("sha256:{digest:x}")
+}
+
+fn now_unix_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -440,6 +577,8 @@ mod tests {
                     revision: "abc".to_owned(),
                     priority: 10,
                     workflows: set([Workflow::ContractQa, Workflow::ClauseExtraction]),
+                    context_capacity: None,
+                    tokenizer_abi: None,
                 },
                 ModelManifest {
                     handle: other,
@@ -447,6 +586,8 @@ mod tests {
                     revision: "def".to_owned(),
                     priority: 0,
                     workflows: set([Workflow::ContractQa]),
+                    context_capacity: None,
+                    tokenizer_abi: None,
                 },
             ],
             adapters: vec![
@@ -471,6 +612,7 @@ mod tests {
                 handle: CapabilityHandle::new("cap/read"),
                 allowed_models: set([base, ModelHandle::new("model/other@def")]),
                 allowed_adapters: set([qa, qa_lower]),
+                expires_unix_ms: None,
             }],
         })
         .expect("valid registry")
@@ -516,6 +658,41 @@ mod tests {
         assert!(matches!(
             registry().resolve(&request),
             Err(RegistryError::UnknownCapability(_))
+        ));
+    }
+
+    #[test]
+    fn expired_capability_is_rejected_before_selection() {
+        let model = ModelHandle::new("model/expiring@1");
+        let registry = ExecutionRegistry::from_manifest(RegistryManifest {
+            schema_version: 1,
+            models: vec![ModelManifest {
+                handle: model.clone(),
+                model_id: "expiring".to_owned(),
+                revision: "1".to_owned(),
+                priority: 0,
+                workflows: set([Workflow::ContractQa]),
+                context_capacity: None,
+                tokenizer_abi: None,
+            }],
+            adapters: Vec::new(),
+            capabilities: vec![CapabilityManifest {
+                handle: CapabilityHandle::new("cap/expired"),
+                allowed_models: set([model]),
+                allowed_adapters: BTreeSet::new(),
+                expires_unix_ms: Some(100),
+            }],
+        })
+        .expect("registry");
+        let intent = ExecutionIntent {
+            capability: CapabilityHandle::new("cap/expired"),
+            workflow: Workflow::ContractQa,
+            model: None,
+            adapter: AdapterRequest::Disabled,
+        };
+        assert!(matches!(
+            registry.authorize(&intent, 100),
+            Err(RegistryError::ExpiredCapability { .. })
         ));
     }
 

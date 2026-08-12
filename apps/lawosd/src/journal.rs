@@ -4,15 +4,16 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 
-use lawos_protocol::{JobMetrics, JobState};
-use rusqlite::{Connection, OptionalExtension, params};
+use lawos_protocol::{JobMetrics, JobState, WorkerCapabilities};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::audit::{
-    AuditRecord, AuditSink, AuditSnapshot, PersistedGeneration, PersistedRequest, RecoveredJob,
+    AuditRecord, AuditSink, AuditSnapshot, DurableIdempotency, PersistedGeneration,
+    PersistedOutcome, PersistedRequest, RecoveredJob, SubmissionClaim,
 };
 
 /// Current durable database schema version.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
+pub const JOURNAL_SCHEMA_VERSION: u32 = 5;
 
 /// Durable journal that commits authoritative state and its audit record in one transaction.
 pub struct SqliteJournal {
@@ -40,6 +41,7 @@ impl SqliteJournal {
         Self::initialize(connection)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn initialize(mut connection: Connection) -> io::Result<Self> {
         let mut schema_version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -83,7 +85,17 @@ impl SqliteJournal {
                      metrics_json    TEXT
                  );
                  CREATE INDEX IF NOT EXISTS audit_events_job_id
-                     ON audit_events(job_id, sequence);",
+                     ON audit_events(job_id, sequence);
+                 CREATE TABLE IF NOT EXISTS idempotency_keys (
+                     idempotency_key    TEXT PRIMARY KEY,
+                     request_fingerprint TEXT NOT NULL,
+                     job_id             INTEGER NOT NULL UNIQUE
+                 );
+                 CREATE TABLE IF NOT EXISTS worker_status (
+                     singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     capabilities_json  TEXT NOT NULL,
+                     updated_unix_ms    TEXT NOT NULL
+                 );",
             )
             .map_err(sql_error)?;
         if schema_version == 1 {
@@ -112,6 +124,18 @@ impl SqliteJournal {
                 .pragma_update(None, "user_version", JOURNAL_SCHEMA_VERSION)
                 .map_err(sql_error)?;
             transaction.commit().map_err(sql_error)?;
+            schema_version = 3;
+        }
+        if schema_version == 3 {
+            connection
+                .pragma_update(None, "user_version", 4)
+                .map_err(sql_error)?;
+            schema_version = 4;
+        }
+        if schema_version == 4 {
+            connection
+                .pragma_update(None, "user_version", JOURNAL_SCHEMA_VERSION)
+                .map_err(sql_error)?;
         }
         if schema_version == 0 {
             connection
@@ -125,77 +149,31 @@ impl SqliteJournal {
 }
 
 impl AuditSink for SqliteJournal {
+    fn record_worker_status(&self, capabilities: &WorkerCapabilities) -> io::Result<()> {
+        let capabilities = serde_json::to_string(capabilities).map_err(io::Error::other)?;
+        self.connection
+            .lock()
+            .map_err(|_| io::Error::other("SQLite journal lock poisoned"))?
+            .execute(
+                "INSERT INTO worker_status (
+                     singleton, capabilities_json, updated_unix_ms
+                 ) VALUES (1, ?1, ?2)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                     capabilities_json = excluded.capabilities_json,
+                     updated_unix_ms = excluded.updated_unix_ms",
+                params![capabilities, crate::audit::timestamp_unix_ms().to_string()],
+            )
+            .map(|_| ())
+            .map_err(sql_error)
+    }
+
     fn record(&self, record: &AuditRecord) -> io::Result<()> {
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| io::Error::other("SQLite journal lock poisoned"))?;
         let transaction = connection.transaction().map_err(sql_error)?;
-        let selection_json = serde_json::to_string(&record.selection).map_err(io::Error::other)?;
-        let generation_json = record
-            .generation
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(io::Error::other)?;
-        let metrics_json = record
-            .metrics
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(io::Error::other)?;
-        transaction
-            .execute(
-                "INSERT INTO audit_events (
-                     sequence, schema_version, timestamp_unix_ms, job_id, event,
-                     from_state, to_state, detail, selection_json, generation_json,
-                     metrics_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    to_sql_integer(record.sequence)?,
-                    i64::from(record.schema_version),
-                    record.timestamp_unix_ms.to_string(),
-                    to_sql_integer(record.job_id)?,
-                    record.event,
-                    record.from.map(state_name),
-                    state_name(record.to),
-                    record.detail,
-                    selection_json,
-                    generation_json,
-                    metrics_json,
-                ],
-            )
-            .map_err(sql_error)?;
-        transaction
-            .execute(
-                "INSERT INTO jobs (
-                     job_id, state, selection_json, generation_json, metrics_json,
-                     updated_unix_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(job_id) DO UPDATE SET
-                     state = excluded.state,
-                     selection_json = excluded.selection_json,
-                     generation_json = COALESCE(excluded.generation_json, jobs.generation_json),
-                     metrics_json = COALESCE(excluded.metrics_json, jobs.metrics_json),
-                     updated_unix_ms = excluded.updated_unix_ms",
-                params![
-                    to_sql_integer(record.job_id)?,
-                    state_name(record.to),
-                    serde_json::to_string(&record.selection).map_err(io::Error::other)?,
-                    generation_json,
-                    metrics_json,
-                    record.timestamp_unix_ms.to_string(),
-                ],
-            )
-            .map_err(sql_error)?;
-        if record.to.is_terminal() {
-            transaction
-                .execute(
-                    "DELETE FROM job_requests WHERE job_id = ?1",
-                    [to_sql_integer(record.job_id)?],
-                )
-                .map_err(sql_error)?;
-        }
+        record_transaction(&transaction, record)?;
         transaction.commit().map_err(sql_error)
     }
 
@@ -211,6 +189,57 @@ impl AuditSink for SqliteJournal {
             )
             .map(|_| ())
             .map_err(sql_error)
+    }
+
+    fn claim_submission(
+        &self,
+        key: &str,
+        request_fingerprint: &str,
+        job_id: u64,
+        request: &PersistedRequest,
+        create: &AuditRecord,
+        queue: &AuditRecord,
+    ) -> io::Result<SubmissionClaim> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| io::Error::other("SQLite journal lock poisoned"))?;
+        let transaction = connection.transaction().map_err(sql_error)?;
+        if let Some((existing_job, fingerprint)) = transaction
+            .query_row(
+                "SELECT job_id, request_fingerprint FROM idempotency_keys
+                 WHERE idempotency_key = ?1",
+                [key],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?
+        {
+            return Ok(SubmissionClaim::Existing {
+                job_id: u64::try_from(existing_job)
+                    .map_err(|_| io::Error::other("negative SQLite job ID"))?,
+                request_fingerprint: fingerprint,
+            });
+        }
+        let request_json = serde_json::to_string(request).map_err(io::Error::other)?;
+        transaction
+            .execute(
+                "INSERT INTO job_requests (job_id, request_json) VALUES (?1, ?2)",
+                params![to_sql_integer(job_id)?, request_json],
+            )
+            .map_err(sql_error)?;
+        record_transaction(&transaction, create)?;
+        record_transaction(&transaction, queue)?;
+        transaction
+            .execute(
+                "INSERT INTO idempotency_keys (
+                     idempotency_key, request_fingerprint, job_id
+                 ) VALUES (?1, ?2, ?3)",
+                params![key, request_fingerprint, to_sql_integer(job_id)?],
+            )
+            .map_err(sql_error)?;
+        transaction.commit().map_err(sql_error)?;
+        Ok(SubmissionClaim::Created)
     }
 
     fn snapshot(&self) -> io::Result<AuditSnapshot> {
@@ -262,10 +291,36 @@ impl AuditSink for SqliteJournal {
                 request: serde_json::from_str(&request_json).map_err(io::Error::other)?,
             });
         }
+        let mut statement = connection
+            .prepare(
+                "SELECT idempotency_key, request_fingerprint, job_id
+                 FROM idempotency_keys ORDER BY job_id",
+            )
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(sql_error)?;
+        let mut idempotency = Vec::new();
+        for row in rows {
+            let (key, request_fingerprint, job_id) = row.map_err(sql_error)?;
+            idempotency.push(DurableIdempotency {
+                key,
+                request_fingerprint,
+                job_id: u64::try_from(job_id)
+                    .map_err(|_| io::Error::other("negative SQLite job ID"))?,
+            });
+        }
         Ok(AuditSnapshot {
             next_job_id: next_counter(max_job_id, "job ID")?,
             next_sequence: next_counter(max_sequence, "audit sequence")?,
             recoverable_jobs,
+            idempotency,
         })
     }
 
@@ -322,6 +377,131 @@ impl AuditSink for SqliteJournal {
             .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
             .transpose()
     }
+
+    fn job_outcome(&self, job_id: u64) -> io::Result<Option<PersistedOutcome>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| io::Error::other("SQLite journal lock poisoned"))?;
+        let row = connection
+            .query_row(
+                "SELECT jobs.state, jobs.selection_json, jobs.generation_json,
+                        jobs.metrics_json,
+                        (SELECT detail FROM audit_events
+                         WHERE audit_events.job_id = jobs.job_id
+                         ORDER BY sequence DESC LIMIT 1),
+                        job_requests.request_json
+                 FROM jobs LEFT JOIN job_requests USING (job_id)
+                 WHERE jobs.job_id = ?1",
+                [to_sql_integer(job_id)?],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some((state, selection, generation, metrics, detail, request)) = row else {
+            return Ok(None);
+        };
+        let request: Option<PersistedRequest> = request
+            .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+            .transpose()?;
+        Ok(Some(PersistedOutcome {
+            state: parse_state(&state)?,
+            selection: serde_json::from_str(&selection).map_err(io::Error::other)?,
+            generation: generation
+                .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+                .transpose()?,
+            metrics: metrics
+                .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+                .transpose()?,
+            detail,
+            admission: request
+                .as_ref()
+                .map_or_else(lawos_protocol::AdmissionEstimate::default, |request| {
+                    request.admission
+                }),
+            authorization: request.map_or_else(
+                || lawos_protocol::AuthorizationSnapshot {
+                    capability: lawos_protocol::CapabilityHandle::new("legacy-unknown"),
+                    registry_revision: "legacy-unknown".to_owned(),
+                    authorized_unix_ms: 0,
+                    expires_unix_ms: None,
+                },
+                |request| request.authorization,
+            ),
+        }))
+    }
+}
+
+fn record_transaction(transaction: &Transaction<'_>, record: &AuditRecord) -> io::Result<()> {
+    let selection_json = serde_json::to_string(&record.selection).map_err(io::Error::other)?;
+    let generation_json = record
+        .generation
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let metrics_json = record
+        .metrics
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(io::Error::other)?;
+    transaction
+        .execute(
+            "INSERT INTO audit_events (
+                 sequence, schema_version, timestamp_unix_ms, job_id, event,
+                 from_state, to_state, detail, selection_json, generation_json,
+                 metrics_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                to_sql_integer(record.sequence)?,
+                i64::from(record.schema_version),
+                record.timestamp_unix_ms.to_string(),
+                to_sql_integer(record.job_id)?,
+                record.event,
+                record.from.map(state_name),
+                state_name(record.to),
+                record.detail,
+                selection_json,
+                generation_json,
+                metrics_json,
+            ],
+        )
+        .map_err(sql_error)?;
+    transaction
+        .execute(
+            "INSERT INTO jobs (
+                 job_id, state, selection_json, generation_json, metrics_json,
+                 updated_unix_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(job_id) DO UPDATE SET
+                 state = excluded.state,
+                 selection_json = excluded.selection_json,
+                 generation_json = COALESCE(excluded.generation_json, jobs.generation_json),
+                 metrics_json = COALESCE(excluded.metrics_json, jobs.metrics_json),
+                 updated_unix_ms = excluded.updated_unix_ms",
+            params![
+                to_sql_integer(record.job_id)?,
+                state_name(record.to),
+                serde_json::to_string(&record.selection).map_err(io::Error::other)?,
+                generation_json,
+                metrics_json,
+                record.timestamp_unix_ms.to_string(),
+            ],
+        )
+        .map_err(sql_error)?;
+    // Keep the authorized request for durable idempotent replay. It is immutable
+    // and no longer interpreted as recoverable once the jobs row is terminal.
+    Ok(())
 }
 
 fn state_name(state: JobState) -> &'static str {
@@ -367,9 +547,43 @@ fn sql_error(error: rusqlite::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use lawos_protocol::{ModelHandle, SelectedModel, WorkerCapabilities};
     use rusqlite::Connection;
 
+    use crate::audit::AuditSink;
+
     use super::{JOURNAL_SCHEMA_VERSION, SqliteJournal};
+
+    #[test]
+    fn worker_load_failure_is_persisted_without_a_job() {
+        let journal = SqliteJournal::in_memory().expect("journal");
+        let capabilities = WorkerCapabilities {
+            model: SelectedModel {
+                handle: ModelHandle::new("model/unavailable@1"),
+                model_id: "unavailable".to_owned(),
+                revision: "1".to_owned(),
+            },
+            context_capacity: 8_192,
+            tokenizer_abi: "unknown".to_owned(),
+            cancellation: true,
+            adapters: false,
+            telemetry: Vec::new(),
+            load_failure: Some("model package failed to load".to_owned()),
+        };
+        journal
+            .record_worker_status(&capabilities)
+            .expect("persist status");
+        let connection = journal.connection.lock().expect("connection");
+        let persisted: String = connection
+            .query_row(
+                "SELECT capabilities_json FROM worker_status WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status row");
+        let restored: WorkerCapabilities = serde_json::from_str(&persisted).expect("status JSON");
+        assert_eq!(restored, capabilities);
+    }
 
     #[test]
     fn unknown_database_schema_is_rejected_explicitly() {
