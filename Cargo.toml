@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/lawos-bench",
     "apps/lawos-cli",
     "apps/lawosd",
     "crates/lawos-core",
@@ -35,6 +36,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 sha2 = "0.10"
 thiserror = "2"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+unicode-segmentation = "1"
 
 # These are a production standard, and crates opt in with `[lints] workspace = true`.
 # A crate that needs different rules (FFI needing `unsafe`, or throwaway

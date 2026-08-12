@@ -7,12 +7,16 @@ auditable state transitions.
 
 ## Current milestone
 
-The first mock request lifecycle is end to end. `lawos ask` compiles an
-addressable, token-budgeted evidence package and canonical prompt IDs, submits a
-job to `lawosd`, then receives evidence, deterministic mock tokens, and a
-terminal completion. The daemon owns queueing, cancellation, worker failures,
-and durable job state plus an append-only audit in SQLite/WAL. Queued work is
-replayed after restart; orphaned running work is failed explicitly.
+The request lifecycle now closes the daemon trust boundary. `lawos ask` uploads
+source text to `document.compile`, receives an immutable `DocumentHandle`, and
+submits only that handle, a question, and execution intent to `infer.submit`.
+`lawosd` owns parsing, retrieval, evidence selection, prompt rendering,
+tokenization, queueing, citation verification, and durable job state. A custom
+client can no longer pair one evidence package with another prompt's token IDs.
+Supported citations carry stable document, node, and span identities plus raw
+source byte bounds; the locator schema also reserves PDF page rectangles.
+`document.mount` is disabled unless `lawosd` is started with one or more
+explicit `--document-root` allowlists.
 
 The current measurement does **not** yet clear the phase gate: against a
 budget-matched fixed-chunk baseline over 526 CUAD questions, complete-evidence
@@ -23,6 +27,7 @@ reasoning are in [the learning log](docs/learning-log.md).
 
 ```text
 apps/
+  lawos-bench/        Frozen end-to-end target-model tournament
   lawos-cli/          Ask one question, or measure retrieval against CUAD
   lawosd/             Daemon binary and dependency-composition root
 crates/
@@ -94,8 +99,8 @@ cargo run -p lawosd -- \
   --state-db /tmp/lawos-real-state.sqlite3
 ```
 
-`lawos ask` uses the same request path for either backend: registry policy
-selects the mounted model, the daemon emits evidence before provisional model
+`lawos ask` uses the same handle-based request path for either backend: registry
+policy selects the mounted model, the daemon emits its compiled evidence before provisional model
 tokens, then parses the strict structured-answer JSON and verifies every
 citation before committing `Completed`. Malformed output, unsupported citations,
 unsafe absence claims, and token-limit truncation terminate as audited failures;
@@ -105,6 +110,19 @@ unsafe absence claims, and token-limit truncation terminate as audited failures;
 pass to the runtime profiler's `--prompt-lengths`. Its defaults are round numbers
 that step over the range the pipeline actually produces, and a kernel gated on a
 shape the product never emits is gated on nothing.
+
+## Target-model tournament
+
+`lawos-bench` validates and executes the pinned 4B/8B × Q4_K_M/Q5_K_M/Q6_K ×
+4K/8K/16K tournament through the production daemon path. It separates cold
+loads, warm quality runs, and sustained thermal runs; preserves every failure in
+the denominator; and writes exact artifact hashes, hardware metadata, raw runs,
+quality slices, runtime distributions, and clustered bootstrap intervals.
+
+Start with [the tournament guide](benchmarks/tournament/README.md). The quality
+suite is not considered frozen until its source spans and exact number/negation
+assertions have been independently annotated under
+[the annotation protocol](benchmarks/evals/ANNOTATION.md).
 
 ## Training
 

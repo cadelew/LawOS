@@ -1,0 +1,121 @@
+{
+  "schema_version": 2,
+  "tournament_id": "lawos-qwen3-4b-8b-silver-v1",
+  "evaluation_tier": "silver",
+  "run_profile": "full",
+  "benchmark_binary": "../../target/release/lawos-bench",
+  "benchmark_sha256": "AUTO",
+  "daemon_binary": "../../target/release/lawosd",
+  "daemon_sha256": "AUTO",
+  "suite_path": "../../artifacts/evals/lawos-quality-v1.json",
+  "suite_sha256": "AUTO",
+  "tokenizer": {
+    "path": "../../artifacts/tokenizer/qwen3-8b/tokenizer.json",
+    "sha256": "AUTO",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218"
+  },
+  "candidates": [
+    {
+      "id": "qwen3-4b-q4-k-m",
+      "model_id": "Qwen/Qwen3-4B-GGUF:Qwen3-4B-Q4_K_M.gguf",
+      "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+      "model_path": "../../artifacts/models/tournament/Qwen3-4B-Q4_K_M.gguf",
+      "model_sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+      "size_class": "4b",
+      "quantization": "q4_k_m"
+    },
+    {
+      "id": "qwen3-4b-q5-k-m",
+      "model_id": "Qwen/Qwen3-4B-GGUF:Qwen3-4B-Q5_K_M.gguf",
+      "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+      "model_path": "../../artifacts/models/tournament/Qwen3-4B-Q5_K_M.gguf",
+      "model_sha256": "aca596860e8cb40af6539e3f2ea40df305f42515deac56d49c08d39a02e6533f",
+      "size_class": "4b",
+      "quantization": "q5_k_m"
+    },
+    {
+      "id": "qwen3-4b-q6-k",
+      "model_id": "Qwen/Qwen3-4B-GGUF:Qwen3-4B-Q6_K.gguf",
+      "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+      "model_path": "../../artifacts/models/tournament/Qwen3-4B-Q6_K.gguf",
+      "model_sha256": "8a08533841623c2a689763b9318d8e27b3e052ad5b38015d4be4c04fa96f68a3",
+      "size_class": "4b",
+      "quantization": "q6_k"
+    },
+    {
+      "id": "qwen3-8b-q4-k-m",
+      "model_id": "Qwen/Qwen3-8B-GGUF:Qwen3-8B-Q4_K_M.gguf",
+      "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+      "model_path": "../../artifacts/models/tournament/Qwen3-8B-Q4_K_M.gguf",
+      "model_sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+      "size_class": "8b",
+      "quantization": "q4_k_m"
+    },
+    {
+      "id": "qwen3-8b-q5-k-m",
+      "model_id": "Qwen/Qwen3-8B-GGUF:Qwen3-8B-Q5_K_M.gguf",
+      "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+      "model_path": "../../artifacts/models/tournament/Qwen3-8B-Q5_K_M.gguf",
+      "model_sha256": "068bae163faa96ad48032daf4e071a6a28fe67d8dcc95367609c2ff165e52738",
+      "size_class": "8b",
+      "quantization": "q5_k_m"
+    },
+    {
+      "id": "qwen3-8b-q6-k",
+      "model_id": "Qwen/Qwen3-8B-GGUF:Qwen3-8B-Q6_K.gguf",
+      "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+      "model_path": "../../artifacts/models/tournament/Qwen3-8B-Q6_K.gguf",
+      "model_sha256": "cb042ccd76795a8830d6be6bd4165245847cc68e41797b13bd61aed4c2cfbce6",
+      "size_class": "8b",
+      "quantization": "q6_k"
+    }
+  ],
+  "contexts": [4096, 8192, 16384],
+  "evidence": {
+    "prompt_schema_revision": "lawos-structured-answer-v5-hardened",
+    "token_budgets_by_context": {
+      "4096": 3600,
+      "8192": 7200,
+      "16384": 14400
+    },
+    "max_seeds": 4,
+    "expansion_depth": 2,
+    "expansion_nodes": 40
+  },
+  "generation": {
+    "max_output_tokens": 384,
+    "batch_size": 2048,
+    "micro_batch_size": 512,
+    "seed": null
+  },
+  "execution": {
+    "warmup_cases": 3,
+    "repetitions": 1,
+    "cold_load_rounds": 3,
+    "cold_load_policy": "process_cold_os_page_cache_preserved",
+    "queue_timeout_seconds": 60,
+    "execution_timeout_seconds": 300,
+    "deterministic_order_seed": 20260806,
+    "quality_case_ids": []
+  },
+  "thermal": {
+    "sustained_seconds": 900,
+    "cooldown_seconds": 300
+  },
+  "environment": {
+    "power_source": "AC adapter",
+    "low_power_mode": "off",
+    "ambient_temperature_c": null,
+    "notes": "Fanless MacBook Air on a hard surface; record room temperature before final test run."
+  },
+  "gates": {
+    "minimum_completion_rate": 0.95,
+    "minimum_status_accuracy": 0.90,
+    "minimum_retrieval_recall": 0.75,
+    "minimum_citation_support": 1.0,
+    "minimum_citation_precision": 0.90,
+    "minimum_citation_recall": 0.85,
+    "minimum_number_accuracy": 0.98,
+    "minimum_negation_accuracy": 0.98
+  }
+}

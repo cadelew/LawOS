@@ -1,0 +1,20 @@
+[package]
+name = "lawos-bench"
+description = "Reproducible model, quantization, context, quality, and thermal tournament"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+laweval = { path = "../../crates/laweval" }
+lawos-protocol = { path = "../../crates/lawos-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

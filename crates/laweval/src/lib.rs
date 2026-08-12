@@ -24,6 +24,7 @@
 pub mod baseline;
 pub mod corpus;
 pub mod metrics;
+pub mod quality;
 
 pub use baseline::{Chunk, ChunkOptions, chunk};
 pub use corpus::{Corpus, CorpusError, LabelledDocument, Span};
