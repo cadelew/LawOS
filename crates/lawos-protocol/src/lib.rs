@@ -10,11 +10,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Current wire-contract version.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-/// One evidence item compiled by the CLI before inference.
+/// One evidence item compiled inside the daemon before inference.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EvidenceItem {
     /// Stable legal address within the submitted document.
@@ -46,12 +46,16 @@ pub enum EvidenceCoverage {
 }
 
 /// Safety metadata attached to the evidence compiled for one request.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EvidenceContext {
     /// What claims the retrieval coverage licenses.
     pub coverage: EvidenceCoverage,
     /// Whether omitted qualifiers or another retrieval condition require review.
     pub requires_review: bool,
+    /// Evidence indices whose meaning may change because a linked qualifier was
+    /// omitted. Review applies only when an answer cites one of these excerpts.
+    #[serde(default)]
+    pub qualifier_review_indices: Vec<usize>,
 }
 
 /// What a structured answer asserts about the submitted evidence.
@@ -76,12 +80,40 @@ pub struct Citation {
     pub quote: String,
 }
 
+/// Stable identity of immutable source bytes.
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct DocumentId(pub String);
+
+/// A durable navigation target for one verified citation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CitationSource {
+    /// Content-derived identity of the original source bytes.
+    pub document_id: DocumentId,
+    /// Stable identity of the parsed node within that source revision.
+    pub node_id: String,
+    /// Stable identity of this source span.
+    pub span_id: String,
+    /// Start byte in the original source.
+    pub raw_start: usize,
+    /// End byte in the original source.
+    pub raw_end: usize,
+    /// One-based PDF page when the mounted source retained pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// PDF rectangle `[x, y, width, height]` when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_rect: Option<[u32; 4]>,
+}
+
 /// Structured model output after schema validation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuredAnswer {
     /// What this answer asserts.
     pub status: AnswerStatus,
+    /// Concise evidence-grounded text returned to the user for an answered result.
+    pub answer: Option<String>,
     /// Citations, present only for an answered result.
     pub citations: Vec<Citation>,
 }
@@ -118,6 +150,9 @@ pub struct CitationVerification {
     pub citation: Citation,
     /// Result of checking it against the evidence event.
     pub verdict: CitationVerdict,
+    /// Daemon-issued source locator, present only for supported citations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CitationSource>,
 }
 
 /// Why a worker stopped generating.
@@ -143,9 +178,9 @@ pub struct AnswerResult {
     pub finish_reason: GenerationFinishReason,
 }
 
-/// Client-owned timings measured before a job reaches the daemon.
+/// Daemon-owned document retrieval and prompt-preparation timings.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ClientMetrics {
+pub struct PreparationMetrics {
     /// Reading the source document.
     pub document_load_micros: Option<u64>,
     /// Cleaning, parsing, graph construction, indexing, and tokenizer setup.
@@ -158,7 +193,7 @@ pub struct ClientMetrics {
     pub expansion_micros: Option<u64>,
     /// Evidence packaging and canonical prompt compilation.
     pub prompt_compilation_micros: Option<u64>,
-    /// Total client work before socket submission.
+    /// Total trusted preparation work before scheduler admission.
     pub total_before_submit_micros: Option<u64>,
 }
 
@@ -169,6 +204,20 @@ pub struct InferenceMetrics {
     pub model_load_micros: Option<u64>,
     /// Canonical prompt token count received by the worker.
     pub prompt_tokens: Option<u64>,
+    /// Prompt tokens whose KV state was reused from a previous request.
+    pub prompt_tokens_reused: Option<u64>,
+    /// Prompt tokens actually evaluated after prefix reuse.
+    pub prompt_tokens_evaluated: Option<u64>,
+    /// Whether any prompt KV state was reused.
+    pub prompt_cache_hit: Option<bool>,
+    /// Whether this document already had a resident cache session.
+    pub prompt_cache_session_hit: Option<bool>,
+    /// Whether cross-request prompt caching was enabled for this invocation.
+    pub prompt_cache_enabled: Option<bool>,
+    /// Document cache sessions evicted while admitting this prompt.
+    pub prompt_cache_evictions: Option<u64>,
+    /// Document cache sessions resident after this invocation.
+    pub prompt_cache_resident_sessions: Option<u64>,
     /// Stable non-control tokens generated by the worker.
     pub generated_tokens: Option<u64>,
     /// Prompt evaluation duration.
@@ -197,8 +246,9 @@ impl InferenceMetrics {
 /// End-to-end measurements attached to every terminal job event.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobMetrics {
-    /// Timings reported by the request compiler.
-    pub client: ClientMetrics,
+    /// Timings measured by the daemon's trusted request compiler.
+    #[serde(alias = "client")]
+    pub preparation: PreparationMetrics,
     /// Time spent waiting between queue admission and worker start.
     pub queue_wait_micros: Option<u64>,
     /// Daemon transition to `Running` until the first stable token event.
@@ -209,14 +259,14 @@ pub struct JobMetrics {
     pub verification_micros: Option<u64>,
     /// Daemon acceptance through the winning terminal transition.
     pub daemon_total_micros: Option<u64>,
-    /// Client pre-submit work plus daemon time when the client supplied its total.
+    /// Trusted preparation work plus scheduler time.
     pub pipeline_total_micros: Option<u64>,
     /// Backend-owned counters and durations.
     pub inference: InferenceMetrics,
 }
 
 /// Opaque authority granted to a local client by the daemon configuration.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct CapabilityHandle(pub String);
 
@@ -240,6 +290,25 @@ impl CapabilityHandle {
 pub struct ModelHandle(pub String);
 
 impl ModelHandle {
+    /// Creates a handle from its wire representation.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the opaque wire representation.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Opaque handle for one immutable document compiled by the daemon.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct DocumentHandle(pub String);
+
+impl DocumentHandle {
     /// Creates a handle from its wire representation.
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
@@ -360,6 +429,81 @@ pub struct ExecutionSelection {
     pub adapter: Option<SelectedAdapter>,
 }
 
+/// Durable client-chosen identity for one logical inference submission.
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct IdempotencyKey(pub String);
+
+impl IdempotencyKey {
+    /// Creates a key from its wire representation.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the opaque wire representation.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Client-supplied lifecycle limits for one logical inference submission.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SubmissionControl {
+    /// Stable key reused after disconnects; the same key may not name different work.
+    pub idempotency_key: IdempotencyKey,
+    /// Absolute Unix-millisecond deadline by which execution must begin.
+    pub queue_deadline_unix_ms: Option<u64>,
+    /// Absolute Unix-millisecond deadline by which execution must finish.
+    pub execution_deadline_unix_ms: Option<u64>,
+    /// Maximum generated tokens reserved during admission.
+    pub max_output_tokens: u32,
+}
+
+/// Daemon-owned resource estimate committed with an admitted request.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AdmissionEstimate {
+    /// Exact canonical prompt token count.
+    pub prompt_tokens: u64,
+    /// Reserved maximum generated token count.
+    pub output_tokens: u64,
+    /// Conservative request-owned memory estimate.
+    pub memory_bytes: u64,
+}
+
+/// Immutable authorization facts captured when a request is admitted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AuthorizationSnapshot {
+    /// Capability that authorized the selected execution artifacts.
+    pub capability: CapabilityHandle,
+    /// Stable digest of the validated registry used for authorization.
+    pub registry_revision: String,
+    /// Unix millisecond at which authorization was evaluated.
+    pub authorized_unix_ms: u64,
+    /// Capability expiration, when the registry grant is time limited.
+    pub expires_unix_ms: Option<u64>,
+}
+
+/// Worker features negotiated before requests are dispatched.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkerCapabilities {
+    /// Exact model revision served by the worker.
+    pub model: SelectedModel,
+    /// Maximum prompt plus generation context supported by the worker.
+    pub context_capacity: u64,
+    /// Semantic tokenizer ABI hash used by the worker.
+    pub tokenizer_abi: String,
+    /// Whether cooperative cancellation is implemented.
+    pub cancellation: bool,
+    /// Whether runtime adapters are implemented.
+    pub adapters: bool,
+    /// Telemetry field names produced by this worker revision.
+    pub telemetry: Vec<String>,
+    /// Sanitized durable load failure; a failed worker does not prevent daemon startup.
+    pub load_failure: Option<String>,
+}
+
 /// A client request wrapped with an explicit protocol version.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClientMessage {
@@ -384,24 +528,36 @@ impl ClientMessage {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
+    /// Upload UTF-8 source bytes and compile an immutable daemon document.
+    #[serde(rename = "document.compile")]
+    DocumentCompile {
+        /// Optional display name; it is not part of document identity.
+        source_name: Option<String>,
+        /// Original UTF-8 source text.
+        source_text: String,
+    },
+    /// Compile an immutable document from a path visible to the daemon.
+    #[serde(rename = "document.mount")]
+    DocumentMount {
+        /// Source path in the daemon's filesystem namespace.
+        path: String,
+    },
     /// Submit one evidence-grounded answer job.
-    Submit {
+    #[serde(rename = "infer.submit")]
+    InferSubmit {
+        /// Daemon-issued immutable document handle.
+        document_handle: DocumentHandle,
         /// User question.
         question: String,
-        /// Canonical prompt token IDs supplied unchanged to the worker.
-        prompt_ids: Vec<u32>,
-        /// Evidence that must be streamed before generated tokens.
-        evidence: Vec<EvidenceItem>,
-        /// Coverage and review constraints produced with the evidence package.
-        #[serde(default)]
-        evidence_context: EvidenceContext,
-        /// Client-side retrieval and prompt-construction measurements.
-        #[serde(default)]
-        client_metrics: Box<ClientMetrics>,
         /// Model/adapter routing request subject to daemon authorization.
         #[serde(default = "ExecutionIntent::local_contract_qa")]
-        intent: ExecutionIntent,
+        execution_intent: ExecutionIntent,
+        /// Durable idempotency and deadline controls.
+        #[serde(default)]
+        control: SubmissionControl,
     },
+    /// Inspect the capabilities negotiated with the supervised worker.
+    Capabilities,
     /// Cancel one queued or running job.
     Cancel {
         /// Daemon-assigned job identifier.
@@ -425,6 +581,24 @@ pub enum JobState {
     Cancelled,
     /// The worker failed.
     Failed,
+}
+
+/// Stable machine-readable reason a request was rejected before ownership.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionCode {
+    /// Bounded queue, token, or memory capacity is exhausted.
+    Overloaded,
+    /// The idempotency key names different work.
+    IdempotencyConflict,
+    /// Deadline fields are expired or inconsistent.
+    InvalidDeadline,
+    /// Capability, model, or adapter authorization failed.
+    Unauthorized,
+    /// Worker load or capability negotiation failed.
+    WorkerUnavailable,
+    /// Another submission invariant was invalid.
+    InvalidRequest,
 }
 
 impl JobState {
@@ -459,12 +633,33 @@ impl ServerMessage {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
+    /// Returns the immutable identity allocated by document compilation.
+    #[serde(rename = "document.ready")]
+    DocumentReady {
+        /// Opaque handle accepted by `infer.submit`.
+        document_handle: DocumentHandle,
+        /// Content-derived source identity used in citations.
+        document_id: DocumentId,
+        /// Parsed addressable node count, excluding the synthetic root.
+        node_count: usize,
+    },
     /// Confirms daemon ownership of a newly assigned ID.
     Accepted {
         /// Daemon-assigned job identifier.
         job_id: u64,
         /// Exact authorized model and optional adapter selected for execution.
         selection: ExecutionSelection,
+        /// True when the idempotency key resolved to an existing durable job.
+        reused: bool,
+        /// Resource reservation committed for the job.
+        admission: AdmissionEstimate,
+        /// Authorization facts frozen at original admission time.
+        authorization: AuthorizationSnapshot,
+    },
+    /// Reports the current worker negotiation result, including durable load failure.
+    Capabilities {
+        /// Negotiated worker contract.
+        capabilities: WorkerCapabilities,
     },
     /// Reports an audited lifecycle transition.
     StateChanged {
@@ -510,6 +705,15 @@ pub enum ServerEvent {
         job_id: u64,
         /// State after processing cancellation.
         state: JobState,
+    },
+    /// Explicitly rejects a request before daemon job ownership begins.
+    Rejected {
+        /// Stable rejection class.
+        code: RejectionCode,
+        /// Whether retrying later with the same logical request may succeed.
+        retryable: bool,
+        /// Sanitized human-readable diagnostic.
+        message: String,
     },
     /// Reports a request or protocol error.
     Error {
@@ -579,7 +783,10 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientMessage, ClientRequest, InferenceMetrics, read_frame, write_frame};
+    use super::{
+        ClientMessage, ClientRequest, DocumentHandle, ExecutionIntent, IdempotencyKey,
+        InferenceMetrics, SubmissionControl, read_frame, write_frame,
+    };
 
     #[test]
     fn frame_round_trips_a_versioned_message() {
@@ -596,6 +803,27 @@ mod tests {
     fn clean_eof_is_not_a_truncated_frame() {
         let actual = read_frame::<ClientMessage>(&mut [].as_slice()).expect("read EOF");
         assert_eq!(actual, None);
+    }
+
+    #[test]
+    fn inference_submission_contains_no_client_prompt_or_evidence() {
+        let message = ClientMessage::current(ClientRequest::InferSubmit {
+            document_handle: DocumentHandle::new("doc_abc"),
+            question: "What requires consent?".to_owned(),
+            execution_intent: ExecutionIntent::local_contract_qa(),
+            control: SubmissionControl {
+                idempotency_key: IdempotencyKey::new("test-request"),
+                queue_deadline_unix_ms: None,
+                execution_deadline_unix_ms: None,
+                max_output_tokens: 256,
+            },
+        });
+        let json = serde_json::to_value(message).expect("serialize submission");
+        let request = &json["request"];
+        assert_eq!(request["type"], "infer.submit");
+        assert!(request.get("prompt_ids").is_none());
+        assert!(request.get("evidence").is_none());
+        assert!(request.get("evidence_context").is_none());
     }
 
     #[test]
