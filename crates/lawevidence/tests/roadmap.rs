@@ -14,8 +14,8 @@ use std::path::Path;
 use lawdoc::{CleanOptions, LawDocument, LegalGraph};
 use lawevidence::{AnswerOptions, CoverageMode};
 use lawprompt::PromptCompiler;
-use lawsearch::Index;
 use lawsearch::analyze::AnalyzeOptions;
+use lawsearch::{DenseEncoder, DenseIndex, Index, SemanticError};
 use lawtoken::LawTokenizer;
 
 fn compiler() -> PromptCompiler {
@@ -61,18 +61,52 @@ this Agreement to an Affiliate without consent.
 /// without retrieval having done anything — which is what the first version of
 /// this test measured.
 #[test]
-#[ignore = "future: semantic retrieval (plan §8.9), currently lexical only"]
 fn a_paraphrase_ranks_the_clause_it_describes_first() {
-    let (document, graph, index) = build(ASSIGNMENT);
-    let answered = lawevidence::answer(
+    struct ConceptEncoder;
+
+    fn encode(text: &str) -> Vec<f32> {
+        let folded = text.to_lowercase();
+        if folded.contains("assign") || folded.contains("hand this contract over") {
+            vec![1.0, 0.0]
+        } else {
+            vec![0.0, 1.0]
+        }
+    }
+
+    impl DenseEncoder for ConceptEncoder {
+        fn model_id(&self) -> &str {
+            "roadmap-concept-encoder-v1"
+        }
+
+        fn encode_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, SemanticError> {
+            Ok(texts.iter().map(|text| encode(text)).collect())
+        }
+
+        fn encode_query(&mut self, query: &str) -> Result<Vec<f32>, SemanticError> {
+            Ok(encode(query))
+        }
+    }
+
+    let (document, graph, _index) = build(ASSIGNMENT);
+    let mut encoder = ConceptEncoder;
+    let dense = DenseIndex::build(&document, &mut encoder).expect("builds dense index");
+    let answered = lawevidence::answer_with_retriever(
         &document,
         &graph,
-        &index,
         "Can the buyer hand this contract over to somebody else?",
         &compiler(),
         &AnswerOptions {
             max_seeds: 1,
             ..AnswerOptions::default()
+        },
+        |query| {
+            lawsearch::search_semantic(
+                &dense,
+                &document,
+                query,
+                &AnalyzeOptions::default(),
+                &mut encoder,
+            )
         },
     )
     .expect("compiles");
@@ -82,8 +116,9 @@ fn a_paraphrase_ranks_the_clause_it_describes_first() {
         answered.seeds.first().copied(),
         Some(assignment),
         "`hand over` and `assign` are the same act and share no characters, so \
-         lexical retrieval ranked something else first",
+        lexical retrieval ranked something else first",
     );
+    assert_eq!(answered.candidates[0].semantic_rank, Some(0));
 }
 
 /// A positive yes/no question searches the full index but packs only the most

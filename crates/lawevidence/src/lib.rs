@@ -49,6 +49,8 @@ pub struct Answered {
     pub plan: QueryPlan,
     /// Nodes retrieval proposed, before expansion.
     pub seeds: Vec<NodeId>,
+    /// Complete ranked candidate trace before the seed cap.
+    pub candidates: Vec<RetrievalCandidate>,
     /// The evidence selected.
     pub package: EvidencePackage,
     /// Exact prompt bytes and canonical token IDs authorized for the worker.
@@ -167,6 +169,38 @@ pub fn answer(
     compiler: &PromptCompiler,
     options: &AnswerOptions,
 ) -> Result<Answered, CompileError> {
+    let result = answer_with_retriever(document, graph, question, compiler, options, |query| {
+        Ok::<_, std::convert::Infallible>(
+            lawsearch::search(index, document, query, &options.analyze).unwrap_or_default(),
+        )
+    });
+    match result {
+        Ok(answered) => Ok(answered),
+        Err(AnswerError::Compile(error)) => Err(error),
+        Err(AnswerError::Retrieval(error)) => match error {},
+    }
+}
+
+/// Route, retrieve through a caller-selected backend, expand, and compile.
+///
+/// The callback receives the compact operational query produced by the router.
+/// This keeps retrieval-model choice outside the evidence compiler while
+/// ensuring lexical, dense, and hybrid paths receive identical query rewriting,
+/// graph expansion, token budgets, and coverage policy.
+///
+/// # Errors
+///
+/// Returns [`AnswerError::Retrieval`] for callback failures and
+/// [`AnswerError::Compile`] when canonical prompt compilation fails.
+#[allow(clippy::too_many_lines)]
+pub fn answer_with_retriever<E>(
+    document: &LawDocument,
+    graph: &LegalGraph,
+    question: &str,
+    compiler: &PromptCompiler,
+    options: &AnswerOptions,
+    mut retrieve: impl FnMut(&str) -> Result<Vec<RetrievalCandidate>, E>,
+) -> Result<Answered, AnswerError<E>> {
     let analyze_options = &options.analyze;
     let limits = &options.limits;
     let route_started = Instant::now();
@@ -177,12 +211,16 @@ pub fn answer(
     let retrieval_query = route::retrieval_query(question);
     let positive_shortlist =
         matches!(plan, QueryPlan::Exhaustive) && route::partial_positive_is_safe(question);
+    let mut ranked_candidates = match &plan {
+        QueryPlan::DirectAddress { .. } | QueryPlan::Definition { .. } => Vec::new(),
+        QueryPlan::Focused | QueryPlan::Exhaustive => {
+            retrieve(&retrieval_query).map_err(AnswerError::Retrieval)?
+        }
+    };
+    prioritize_coordinated_matches(question, &mut ranked_candidates);
     let ranked_nodes = || {
-        let mut candidates = lawsearch::search(index, document, &retrieval_query, analyze_options)
-            .unwrap_or_default();
-        prioritize_coordinated_matches(question, &mut candidates);
-        candidates
-            .into_iter()
+        ranked_candidates
+            .iter()
             .map(|candidate| candidate.node_id)
             .collect::<Vec<_>>()
     };
@@ -264,24 +302,28 @@ pub fn answer(
         &options.compile,
         &plan,
         exhaustive_scope,
-    )?;
+    )
+    .map_err(AnswerError::Compile)?;
 
     let included: Vec<_> = package
         .included()
         .map(|node| (node, GraphPath::default()))
         .collect();
-    let prompt = compiler.compile(&compile::request_for(
-        document,
-        &included,
-        question,
-        &compile_options,
-    ))?;
+    let prompt = compiler
+        .compile(&compile::request_for(
+            document,
+            &included,
+            question,
+            &compile_options,
+        ))
+        .map_err(AnswerError::Compile)?;
     package.token_count = prompt.token_count();
     let compilation_time = compilation_started.elapsed();
 
     Ok(Answered {
         plan,
         seeds,
+        candidates: ranked_candidates,
         package,
         prompt,
         timings: AnswerTimings {
@@ -291,6 +333,17 @@ pub fn answer(
             compilation: compilation_time,
         },
     })
+}
+
+/// Retrieval or prompt-compilation failure from [`answer_with_retriever`].
+#[derive(Debug, thiserror::Error)]
+pub enum AnswerError<E> {
+    /// The selected retrieval backend could not rank candidates.
+    #[error("retrieving evidence: {0}")]
+    Retrieval(E),
+    /// Canonical evidence or prompt compilation failed.
+    #[error(transparent)]
+    Compile(CompileError),
 }
 
 /// Move candidates that express the complete requested concept ahead of nodes

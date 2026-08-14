@@ -75,6 +75,12 @@ than vendored:
 
 cargo run -p lawosd -- --state-db /tmp/lawos-state.sqlite3
 
+# Opt into the evaluated BGE-base-Q dense-only path. The first compile builds a
+# content-addressed vector sidecar; later daemon restarts validate and mount it.
+cargo run --release -p lawosd -- \
+  --state-db /tmp/lawos-state.sqlite3 \
+  --semantic-retrieval
+
 cargo run -p lawos-cli -- ask \
   --doc artifacts/corpus/extracted/armstrong-ip.txt \
   --question "May Arizona assign the Assigned Copyrights without consent?"
@@ -83,6 +89,24 @@ cargo run -p lawos-cli -- ask \
 cargo run -p lawos-cli -- cancel --job 1
 
 cargo run --release -p lawos-cli -- eval --limit 40
+
+# Add the default local BGE-small one-vector and BM25+dense hybrid baselines.
+# The first run downloads the ONNX model into artifacts/models/embeddings.
+cargo run --release -p lawos-cli -- eval --limit 40 --semantic
+
+# Compare another pinned one-vector encoder on the identical evaluation path.
+# Choices: bge-small, bge-base-q, gte-base-q, and mxbai-large-q.
+cargo run --release -p lawos-cli -- eval --limit 40 \
+  --semantic --semantic-model bge-base-q
+
+# Run the frozen 3x3 lexical-weight x consensus-bonus fusion grid. This implies
+# --semantic and keeps lexical-only, dense-only, and legacy hybrid controls.
+cargo run --release -p lawos-cli -- eval --limit 20 \
+  --semantic-model bge-base-q --fusion-sweep
+
+# Add the native BGE-M3 ColBERT-style MaxSim arms. This implies --semantic so
+# the cheaper one-vector control is always present in the same run.
+cargo run --release -p lawos-cli -- eval --limit 40 --colbert
 ```
 
 The mock remains the default. To exercise the same lifecycle with the small
@@ -106,10 +130,31 @@ citation before committing `Completed`. Malformed output, unsupported citations,
 unsafe absence claims, and token-limit truncation terminate as audited failures;
 `insufficient_evidence` is a valid completed answer.
 
+`lawosd --semantic-retrieval` mounts the exact benchmarked BGE-base-Q snapshot
+and uses dense-only ranking through the existing evidence router. Direct section
+and definition queries remain deterministic, while exhaustive plans retain their
+coverage rules. Dense vectors are stored under `artifacts/indexes/dense` by
+default in a checksummed `.lawdense` sidecar bound to the source-derived document
+ID, parsed document revision, complete encoder identity, dimensions, and ordered
+node IDs. A missing or invalid derived artifact is rebuilt atomically; a valid
+artifact avoids document re-encoding after restart. The model and index cache
+paths can be overridden with `--semantic-model-cache` and `--dense-index-cache`.
+
 `eval` also prints the measured prefill distribution and the operating points to
 pass to the runtime profiler's `--prompt-lengths`. Its defaults are round numbers
 that step over the range the pipeline actually produces, and a kernel gated on a
-shape the product never emits is gated on nothing.
+shape the product never emits is gated on nothing. With `--semantic`, it reports
+the dense-only and BM25+dense RRF paths separately, including per-query time to
+first evidence, dense-index build time, and uncompressed vector bytes.
+`--semantic-model` selects a pinned FastEmbed encoder without changing the rest
+of the evaluation path. The models are local ONNX at query time; after each
+initial artifact download they reuse the project cache. `--colbert` additionally
+reports exact token-level MaxSim and its BM25 RRF hybrid, including contextual
+token-vector count and index footprint. It is an experimental comparison arm,
+not the daemon's production retriever. `--fusion-sweep` runs the predeclared
+lexical weights `{0.25, 0.5, 1.0}` crossed with consensus bonuses
+`{0, 0.005, 0.01}` at semantic weight `1.0`, then prints the complete category
+report for the highest-recall arm.
 
 ## Target-model tournament
 

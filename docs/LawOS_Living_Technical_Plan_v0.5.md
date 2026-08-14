@@ -2547,6 +2547,8 @@ Deliverables:
 
 - Production-path decision for the semantic encoder; a Python-only ColBERT server cannot pass the phase gate.
 
+- Versioned, checksummed, content-addressed persistence for promoted semantic node vectors; query-time service must not rebuild document embeddings after every restart.
+
 - Reciprocal-rank fusion with retrieval provenance.
 
 - Deterministic graph expansion for definitions, references, exceptions, conditions, amendments, and supersession.
@@ -2927,7 +2929,7 @@ Avoid positioning as only a legal chatbot or only a CUDA kernel project.
 
 - **ID:** D-022; **Decision:** Direct address lookup, exact phrase search, and BM25 are mandatory fast-path baselines; **Status:** Accepted; **Revisit trigger:** No current trigger
 
-- **ID:** D-023; **Decision:** ColBERT-style late interaction is the primary high-recall semantic candidate, but promotion is benchmark-gated against a simpler dense retriever; **Status:** Provisional; **Revisit trigger:** Recall-per-millisecond or memory footprint does not justify it
+- **ID:** D-023; **Decision:** ColBERT-style late interaction is a high-recall semantic candidate, but promotion is benchmark-gated against a simpler dense retriever; **Status:** Provisional — the native BGE-M3 INT8 exact-MaxSim candidate was not promoted on the 2026-08-13 20-contract control because BM25+MaxSim tied BM25+BGE-small at 0.719 complete-evidence recall while taking 137.2 ms versus 13.9 ms and 28.8 MiB versus 82 KiB of vectors per document; **Revisit trigger:** a materially different model or larger frozen split demonstrates incremental recall or final-quality value that justifies latency and memory
 
 - **ID:** D-024; **Decision:** Definitions, cross-references, conditions, exceptions, amendments, and supersession are resolved through deterministic typed graph expansion; **Status:** Accepted; **Revisit trigger:** A learned graph policy materially improves quality without reducing auditability
 
@@ -2962,6 +2964,10 @@ Avoid positioning as only a legal chatbot or only a CUDA kernel project.
 - **ID:** D-039; **Decision:** TensorRT-LLM 1.2 is integrated through its supported PyTorch backend in an isolated worker; the removed TensorRT engine-build workflow is not a new dependency; **Status:** Accepted; **Revisit trigger:** TensorRT-LLM restores a stable native C++ execution API or another backend wins the benchmark
 
 - **ID:** D-040; **Decision:** llama.cpp CUDA is retained as a native C++ NVIDIA fallback and portability baseline; **Status:** Accepted; **Revisit trigger:** It cannot maintain model or feature parity at acceptable cost
+
+- **ID:** D-041; **Decision:** BGE-small remains the inexpensive one-vector control while quantized BGE-base v1.5 dense-only is the leading semantic implementation candidate; direct lookup and BM25 remain separate fast paths rather than an always-on fused ranking; **Status:** Provisional — on the 2026-08-13 first-20-contract control BGE-base dense-only reached 0.731 complete-evidence recall with 2436 mean prefill and 164.1 KiB/document, while the best predeclared 3×3 weighted-RRF arm reached 0.729 with 2490 mean prefill and the legacy hybrid reached 0.719; **Revisit trigger:** a frozen held-out split, selective query router, or persisted-index and accelerated MXBAI evaluation demonstrates a better encoder/policy
+
+- **ID:** D-042; **Decision:** `lawosd` may opt into the exact benchmarked BGE-base-Q snapshot and persist its node vectors as a content-addressed `.lawdense` sidecar; mounting requires checksum, schema, parsed-document revision, encoder identity, dimension, and ordered-node validation, and invalid derived caches rebuild atomically; **Status:** Accepted as the Phase 4 semantic implementation path — on the Cerence CUAD contract document compilation fell from 9,042.6 ms cold to 4.8 ms after daemon restart with a 231.8 KiB artifact; **Revisit trigger:** the full `.lawdoc` package subsumes the sidecar, a signed encoder package replaces the FastEmbed cache, or another encoder wins a frozen held-out gate
 
 ## 24. Open Questions
 

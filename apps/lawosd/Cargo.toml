@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+fastembed = { version = "5.17.4", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"] }
 lawos-core = { path = "../../crates/lawos-core" }
 lawos-protocol = { path = "../../crates/lawos-protocol" }
 lawdoc = { path = "../../crates/lawdoc" }

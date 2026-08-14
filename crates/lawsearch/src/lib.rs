@@ -25,6 +25,7 @@
 //! ```text
 //! LawDocument ──analyze──> terms ──> Index ──┬── bm25::score ──┐
 //!                                            └── phrase::phrase ┼─> candidate::fuse
+//! LawDocument ──DenseEncoder────────> DenseIndex ───────────────┤
 //! LawDocument::by_address / ::definition ─────────────────────┘
 //! ```
 //!
@@ -37,13 +38,17 @@ pub mod analyze;
 pub mod bm25;
 pub mod candidate;
 pub mod index;
+pub mod late_interaction;
 pub mod phrase;
+pub mod semantic;
 
 pub use analyze::{Analysis, AnalyzeOptions, AnalyzeWarning, Term, analyze};
 pub use bm25::{Bm25Params, Scored};
 pub use candidate::{FusionParams, RetrievalCandidate, TermMatch};
 pub use index::{Index, Posting, Revision};
+pub use late_interaction::{LateInteractionEncoder, LateInteractionIndex, TokenMatrix};
 pub use phrase::PhraseHit;
+pub use semantic::{DenseEncoder, DenseIndex, SemanticError, SemanticHit};
 
 use lawdoc::LawDocument;
 
@@ -62,6 +67,9 @@ pub enum SearchError {
         /// Revision of the document being queried.
         document: Revision,
     },
+    /// Dense index construction or execution failed.
+    #[error(transparent)]
+    Semantic(#[from] SemanticError),
 }
 
 /// Run a lexical query against a document.
@@ -93,6 +101,171 @@ pub fn search(
     // Direct lookup first, and without touching the index: a question naming a
     // section or a defined term should never pay for retrieval. Reuses the maps
     // `lawdoc` already derives rather than duplicating them here.
+    let direct = direct_matches(document, query, &analysis);
+
+    let phrases = phrase::phrase(index, &analysis);
+    let lexical = bm25::score(index, &analysis, options, &Bm25Params::default());
+
+    let mut candidates = candidate::fuse(&direct, &phrases, &lexical, &FusionParams::default());
+    attach_term_matches(index, &analysis, options, &mut candidates);
+    Ok(candidates)
+}
+
+/// Run a one-vector semantic query without lexical scores.
+///
+/// Direct legal-address and defined-term lookup remains active because it is a
+/// deterministic primitive rather than a competing retrieval model.
+///
+/// # Errors
+///
+/// Rejects stale documents, incompatible encoder identities, and backend or
+/// vector-validation failures.
+pub fn search_semantic(
+    index: &DenseIndex,
+    document: &LawDocument,
+    query: &str,
+    options: &AnalyzeOptions,
+    encoder: &mut (impl DenseEncoder + ?Sized),
+) -> Result<Vec<RetrievalCandidate>, SearchError> {
+    let analysis = analyze(query, options);
+    let direct = direct_matches(document, query, &analysis);
+    let semantic = index.search(document, query, encoder)?;
+    Ok(candidate::fuse_hybrid(
+        &direct,
+        &[],
+        &[],
+        &semantic,
+        &FusionParams::default(),
+    ))
+}
+
+/// Run BM25, phrase, and one-vector semantic retrieval, fused by rank.
+///
+/// # Errors
+///
+/// Rejects stale lexical or dense indexes, incompatible encoder identities,
+/// and backend or vector-validation failures.
+pub fn search_hybrid(
+    lexical_index: &Index,
+    dense_index: &DenseIndex,
+    document: &LawDocument,
+    query: &str,
+    options: &AnalyzeOptions,
+    encoder: &mut (impl DenseEncoder + ?Sized),
+) -> Result<Vec<RetrievalCandidate>, SearchError> {
+    search_hybrid_with_params(
+        lexical_index,
+        dense_index,
+        document,
+        query,
+        options,
+        encoder,
+        &FusionParams::default(),
+    )
+}
+
+/// Run parameterized BM25, phrase, and one-vector semantic rank fusion.
+///
+/// This is the explicit evaluation boundary for fusion-policy ablations. It
+/// preserves the same retrieval and provenance as [`search_hybrid`] while
+/// allowing lexical/semantic weights and the consensus bonus to vary.
+///
+/// # Errors
+///
+/// Rejects stale lexical or dense indexes, incompatible encoder identities,
+/// and backend or vector-validation failures.
+#[allow(clippy::too_many_arguments)]
+pub fn search_hybrid_with_params(
+    lexical_index: &Index,
+    dense_index: &DenseIndex,
+    document: &LawDocument,
+    query: &str,
+    options: &AnalyzeOptions,
+    encoder: &mut (impl DenseEncoder + ?Sized),
+    params: &FusionParams,
+) -> Result<Vec<RetrievalCandidate>, SearchError> {
+    let document_revision = Revision::of(document);
+    if lexical_index.revision() != document_revision {
+        return Err(SearchError::RevisionMismatch {
+            index: lexical_index.revision(),
+            document: document_revision,
+        });
+    }
+
+    let analysis = analyze(query, options);
+    let direct = direct_matches(document, query, &analysis);
+    let phrases = phrase::phrase(lexical_index, &analysis);
+    let lexical = bm25::score(lexical_index, &analysis, options, &Bm25Params::default());
+    let semantic = dense_index.search(document, query, encoder)?;
+    let mut candidates = candidate::fuse_hybrid(&direct, &phrases, &lexical, &semantic, params);
+    attach_term_matches(lexical_index, &analysis, options, &mut candidates);
+    Ok(candidates)
+}
+
+/// Run ColBERT-style late-interaction retrieval without lexical scores.
+///
+/// # Errors
+///
+/// Rejects stale documents, incompatible encoder identities, and backend or
+/// token-vector validation failures.
+pub fn search_late_interaction(
+    index: &LateInteractionIndex,
+    document: &LawDocument,
+    query: &str,
+    options: &AnalyzeOptions,
+    encoder: &mut impl LateInteractionEncoder,
+) -> Result<Vec<RetrievalCandidate>, SearchError> {
+    let analysis = analyze(query, options);
+    let direct = direct_matches(document, query, &analysis);
+    let semantic = index.search(document, query, encoder)?;
+    Ok(candidate::fuse_hybrid(
+        &direct,
+        &[],
+        &[],
+        &semantic,
+        &FusionParams::default(),
+    ))
+}
+
+/// Run BM25, phrase, and ColBERT-style retrieval fused by reciprocal rank.
+///
+/// # Errors
+///
+/// Rejects stale lexical or late-interaction indexes, incompatible encoder
+/// identities, and backend or token-vector validation failures.
+pub fn search_hybrid_late_interaction(
+    lexical_index: &Index,
+    late_index: &LateInteractionIndex,
+    document: &LawDocument,
+    query: &str,
+    options: &AnalyzeOptions,
+    encoder: &mut impl LateInteractionEncoder,
+) -> Result<Vec<RetrievalCandidate>, SearchError> {
+    let document_revision = Revision::of(document);
+    if lexical_index.revision() != document_revision {
+        return Err(SearchError::RevisionMismatch {
+            index: lexical_index.revision(),
+            document: document_revision,
+        });
+    }
+
+    let analysis = analyze(query, options);
+    let direct = direct_matches(document, query, &analysis);
+    let phrases = phrase::phrase(lexical_index, &analysis);
+    let lexical = bm25::score(lexical_index, &analysis, options, &Bm25Params::default());
+    let semantic = late_index.search(document, query, encoder)?;
+    let mut candidates = candidate::fuse_hybrid(
+        &direct,
+        &phrases,
+        &lexical,
+        &semantic,
+        &FusionParams::default(),
+    );
+    attach_term_matches(lexical_index, &analysis, options, &mut candidates);
+    Ok(candidates)
+}
+
+fn direct_matches(document: &LawDocument, query: &str, analysis: &Analysis) -> Vec<lawdoc::NodeId> {
     let mut direct = Vec::new();
     for term in &analysis.terms {
         if let Some(node) = document.by_address(&term.surface) {
@@ -104,13 +277,7 @@ pub fn search(
     }
     direct.sort_unstable();
     direct.dedup();
-
-    let phrases = phrase::phrase(index, &analysis);
-    let lexical = bm25::score(index, &analysis, options, &Bm25Params::default());
-
-    let mut candidates = candidate::fuse(&direct, &phrases, &lexical, &FusionParams::default());
-    attach_term_matches(index, &analysis, options, &mut candidates);
-    Ok(candidates)
+    direct
 }
 
 /// Record which query terms each candidate actually matched.

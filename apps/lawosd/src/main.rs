@@ -12,6 +12,7 @@ use lawosd::documents::DocumentService;
 use lawosd::journal::SqliteJournal;
 use lawosd::registry::ExecutionRegistry;
 use lawosd::scheduler::{InferenceWorker, MockWorker, Scheduler};
+use lawosd::semantic::BgeBaseEncoder;
 use lawosd::server::DaemonServer;
 use lawosd::worker_process::{
     SupervisedProcessWorker, WORKER_MODE_ARGUMENT, WorkerLaunchConfig, run_worker_from_environment,
@@ -74,6 +75,18 @@ struct Args {
     /// Highest-ranked retrieval hits admitted as graph-expansion seeds.
     #[arg(long, default_value_t = 4)]
     max_seeds: usize,
+    /// Use the evaluated BGE-base-Q dense-only retriever for focused questions.
+    #[arg(long)]
+    semantic_retrieval: bool,
+    /// FastEmbed model cache used by the BGE-base-Q semantic retriever.
+    #[arg(long, default_value = "artifacts/models/embeddings/fastembed")]
+    semantic_model_cache: PathBuf,
+    /// Content-addressed persisted dense indexes.
+    #[arg(long, default_value = "artifacts/indexes/dense")]
+    dense_index_cache: PathBuf,
+    /// CPU threads used by the ONNX semantic encoder.
+    #[arg(long, default_value_t = 4)]
+    semantic_threads: usize,
     /// Maximum graph-expansion edge depth.
     #[arg(long, default_value_t = 2)]
     expansion_depth: usize,
@@ -91,6 +104,16 @@ enum Backend {
     LawrtMac,
 }
 
+fn project_path(path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(WORKER_MODE_ARGUMENT) {
@@ -105,7 +128,9 @@ fn main() -> anyhow::Result<()> {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../artifacts/tokenizer/qwen3-8b/tokenizer.json")
     });
-    let documents = DocumentService::load_with_options(
+    let semantic_model_cache = project_path(&args.semantic_model_cache);
+    let dense_index_cache = project_path(&args.dense_index_cache);
+    let mut documents = DocumentService::load_with_options(
         &tokenizer_path,
         AnswerOptions {
             compile: CompileOptions {
@@ -121,6 +146,10 @@ fn main() -> anyhow::Result<()> {
         },
     )?
     .with_mount_roots(args.document_root.clone());
+    if args.semantic_retrieval {
+        let encoder = BgeBaseEncoder::load(semantic_model_cache, args.semantic_threads)?;
+        documents = documents.with_dense_retrieval(encoder, dense_index_cache.clone());
+    }
     let audit = Arc::new(SqliteJournal::open(&args.state_db)?);
     let registry = args
         .registry
@@ -211,6 +240,17 @@ fn main() -> anyhow::Result<()> {
     println!("lawosd listening on {}", args.socket.display());
     println!("state and audit journal: {}", args.state_db.display());
     println!("inference backend: {:?}", args.backend);
+    println!(
+        "retrieval: {}",
+        if args.semantic_retrieval {
+            format!(
+                "BGE-base-Q dense-only (index cache {})",
+                dense_index_cache.display()
+            )
+        } else {
+            "lexical BM25".to_owned()
+        }
+    );
     println!(
         "prompt cache: {}{}",
         if args.prompt_cache {

@@ -885,3 +885,320 @@ made that visible.
 
 **Spec:** plan §8.6 (TTFT contract), §8.13 (query plans), §14.5 (fairness),
 §16.1 (ingestion edge cases)
+
+---
+
+## 2026-08-13 — One-vector semantic baseline before ColBERT
+
+**Tried:** implement the deliberately cheaper semantic control required by plan
+§8.9 before spending complexity on late interaction. The baseline is BGE-small
+v1.5 snapshot `ea104dacec62c0de699686887e3f920caeb4f3e3` through local
+ONNX/FastEmbed, one normalized 384-dimensional vector per
+non-definition legal node, exact cosine scan, and the model-card query
+instruction. BM25 and dense results fuse by reciprocal rank; raw cosine and each
+retriever's rank remain provenance rather than pretending their scores share a
+scale. The existing router, graph traversal, prompt compiler, token budget, and
+CUAD labels are unchanged across arms.
+
+The first 20 prepared CUAD contracts produced 231 positive labelled questions in
+release mode:
+
+```text
+retriever                     complete recall   mean prefill   mean time to evidence
+section BM25 + graph                   0.633          2423                    9.0 ms
+one-vector BGE-small + graph           0.668          2361                   12.6 ms
+BM25 + BGE-small RRF + graph           0.719          2464                   13.2 ms
+fixed 512-token chunks                 0.456          1964                       n/a
+```
+
+Hybrid adds 8.6 absolute recall points over the existing lexical path for 41
+mean prompt tokens (+1.7%) and 4.2 ms of measured query-path latency. Dense-only
+also beats lexical overall, but it is complementary rather than a replacement:
+it rescued paraphrase-heavy categories such as Affiliate License-Licensee and
+Price Restrictions while losing badly on Insurance and some exact legal
+language. RRF retained the strengths of both and met the provisional 200 ms
+hybrid query gate by a wide margin.
+
+**The expensive number is compilation, not querying.** Dense indexes were rebuilt
+for every document and averaged 8162.2 ms per document. The uncompressed vectors
+averaged only 82.0 KiB per document, so exact scan is not yet the bottleneck and
+adding ANN would solve the wrong problem. Persisting the vectors in the planned
+`.lawdoc` package is the next productionization requirement.
+
+**This is not yet a promotion claim.** The slice is the first 20 corpus entries,
+not a frozen held-out split; the metric covers retrieval of positive CUAD spans,
+not final answer correctness or human preference; and the model artifact is
+cached rather than shipped in a signed package. It is enough to establish the
+control ColBERT must beat. The late-interaction experiment should target the
+remaining hybrid failures—especially Joint IP Ownership, Non-Transferable
+License, and ROFR/ROFO/ROFN—and must improve complete-evidence recall enough to
+pay for its larger index and query cost. No blind review is needed for that
+retrieval gate; labeled spans and measured latency are the judge.
+
+**Learned:** semantic retrieval earned a place in the candidate cascade, but the
+one-vector result also narrowed the next question. ColBERT is no longer “add a
+better retriever”; it is an ablation against 0.719 recall, 13.2 ms query-path
+time, and 82.0 KiB/document on this exact slice.
+
+**Spec:** plan §8.5 (compiled indexes), §8.6 (TTFT), §8.9 (ColBERT control),
+§8.10 (RRF and provenance), §14.2 (complete-evidence recall), §18 Phase 4
+
+---
+
+## 2026-08-13 — BGE-M3 MaxSim does not beat the one-vector control
+
+**Tried:** the next planned semantic candidate immediately after freezing the
+one-vector result. FastEmbed 5.17.4 exposes native BGE-M3 multi-vector output, so
+this required no Python service: quantized BGE-M3 snapshot
+`2b34e84df040034d4b9eabb62383a87c18955822`, 512-token node truncation, one
+normalized 1024-dimensional vector per encoder token, exact mean-MaxSim, and RRF
+with the same BM25 results. Mean-MaxSim and summed MaxSim produce the same rank
+for a fixed query; the mean keeps provenance scores comparable across query
+lengths. BGE-M3's dense and learned-sparse outputs were intentionally discarded
+so the late-interaction ablation changed only one retrieval component.
+
+The identical first-20-contract, 231-question CUAD slice produced:
+
+```text
+retriever                         recall   prefill   time to evidence
+BM25 + graph                       0.633      2423             10.1 ms
+BGE-small one-vector + graph       0.668      2361             14.3 ms
+BM25 + BGE-small RRF + graph       0.719      2464             13.9 ms
+BGE-M3 MaxSim + graph              0.672      2280            137.4 ms
+BM25 + BGE-M3 MaxSim RRF + graph   0.719      2474            137.2 ms
+```
+
+The quality result is a tie, not a promotion. MaxSim recovered Joint IP
+Ownership (0.000 → 1.000), Irrevocable or Perpetual License (0.500 → 1.000), and
+one Non-Transferable License span, but lost Covenant Not to Sue (0.600 → 0.200),
+some Insurance, IP Ownership Assignment, License Grant, Termination for
+Convenience, and Warranty Duration evidence. The complementary category changes
+cancelled in aggregate.
+
+The systems cost is unambiguous:
+
+```text
+                            BGE-small one-vector   BGE-M3 MaxSim
+index build / document                 8.56 s             32.82 s
+vector payload / document             82 KiB              28.8 MiB
+query path                            13.9 ms             137.2 ms
+observed process RSS                     n/a       approximately 6-8 GiB
+```
+
+MaxSim remains under the provisional 200 ms mounted-query gate, but it is about
+10× slower per query and 360× larger on vector payload while adding no recall.
+It therefore fails plan §8.9's recall-per-millisecond and memory promotion gate.
+Compression or persisted indexes would reduce systems cost but cannot repair a
+zero quality gain, so optimizing this exact candidate would be premature.
+
+**Decision:** retain the generic exact late-interaction index and `--colbert`
+benchmark arm for reproducibility, but do not wire BGE-M3 into `lawosd`. Keep
+BM25+BGE-small RRF as the semantic candidate. Revisit late interaction only with
+a materially different legal-domain model, a larger frozen evaluation split, or
+evidence that a three-retriever ensemble improves final quality enough to pay for
+the additional model and index.
+
+**Learned:** ColBERT-style matching did recover multi-concept legal categories,
+but “more expressive” was not “better overall.” Building the cheap control first
+made the right decision obvious; without it, 0.719 would have looked like a win
+over lexical retrieval instead of an expensive tie.
+
+**Spec:** plan §8.6 (TTFT), §8.9 (late-interaction promotion gate), §8.10
+(rank fusion), §14.5 (fair ablations), §18 Phase 4
+
+---
+
+## 2026-08-13 — One-vector encoder sweep favors BGE-base, but not current fusion
+
+**Tried:** generalize the native ONNX one-vector evaluation arm so the encoder is
+an explicit CLI choice and exact artifact identity remains in the report. Four
+FastEmbed 5.17.4 choices now run through the same node representation, 512-token
+limit, exact cosine scan, direct lookup, graph expansion, prompt compiler, and
+token budget: BGE-small, quantized BGE-base v1.5, quantized GTE-base v1.5, and
+quantized MXBAI-embed-large v1. The BGE and MXBAI model-card retrieval
+instructions are applied only to queries; GTE receives no instruction.
+
+The one-contract smoke gate (19 positive questions) rejected GTE and advanced
+BGE-base and MXBAI:
+
+```text
+encoder              dense recall   BM25+dense recall   query path   vector payload
+BGE-small                    0.609               0.717       ~11 ms          102 KiB
+BGE-base-Q                   0.717               0.739       ~34 ms          204 KiB
+GTE-base-Q                   0.652               0.609       ~13 ms          204 KiB
+MXBAI-large-Q                0.804               0.717       ~26 ms          272 KiB
+```
+
+BGE-base then completed the identical first-20-contract, 231-question control:
+
+```text
+retriever                         recall   prefill   time to evidence
+BM25 + graph                       0.633      2423             10.2 ms
+BGE-base-Q one-vector + graph      0.731      2436             37.8 ms
+BM25 + BGE-base-Q RRF + graph      0.719      2505             38.4 ms
+```
+
+Its cold index build averaged 8.21 seconds/document and 164.1 KiB/document of
+uncompressed vectors. Dense-only BGE-base is therefore the best completed broad
+one-vector arm so far: 1.2 absolute recall points above the established
+BM25+BGE-small control, with a still-small index and sub-40 ms measured query
+path. The gain is promising but too small, and the slice too exploratory, to
+declare a production promotion by itself.
+
+MXBAI's broad cold-build pass was interrupted after exceeding a 15-minute
+development-time cutoff without completing. Its one-contract quality remains
+interesting, but that result does not substitute for a comparable broad score;
+the failed runtime budget is itself evidence against using it as the routine
+iteration default. It remains selectable for a persisted-index or hardware-
+accelerated follow-up rather than disappearing from the harness.
+
+**Found:** equal-weight hybrid fusion reduced broad BGE-base recall from 0.731 to
+0.719, just as it reduced MXBAI's smoke recall from 0.804 to 0.717. That is not
+evidence that lexical retrieval is useless. It is evidence that the present
+fusion rule needs its own ablation: each RRF contribution near the top is about
+`1 / 60`, while the flat `0.1` consensus bonus can dominate rank evidence. The
+next fair experiment is a frozen sweep of semantic/lexical weights and consensus
+bonus, reporting dense-only and lexical-only controls throughout. Retuning on
+these same 20 exploratory contracts and reporting only the winner would leak the
+evaluation set into the policy.
+
+**Decision:** keep BGE-small as the inexpensive named control, retain all four
+encoder choices behind `--semantic-model`, and advance BGE-base-Q as the leading
+dense-only challenger. Do not promote MXBAI or change the daemon retriever yet.
+Resolve fusion on a frozen split, then compare the winning policy against both
+BGE-small hybrid and BGE-base dense-only.
+
+**Learned:** model choice and fusion choice are independent variables. A stronger
+embedding can look worse when a heuristic consensus term overwhelms its rank,
+so “hybrid” is not automatically an upgrade and must earn promotion like any
+other retriever.
+
+**Spec:** plan §8.6 (TTFT), §8.9 (one-vector control), §8.10 (rank fusion),
+§14.5 (fair ablations), §18 Phase 4
+
+---
+
+## 2026-08-13 — Fusion sweep does not beat BGE-base dense-only
+
+**Tried:** turn the fusion concern from the encoder sweep into a predeclared
+ablation rather than tuning one value at a time against the score. The grid was
+fixed before the broad result: lexical RRF weights `{0.25, 0.5, 1.0}` crossed
+with consensus bonuses `{0, 0.005, 0.01}`, semantic weight fixed at `1.0`, RRF
+constant fixed at `60`, and direct-match priority unchanged. The existing
+equal-weight, `0.1`-consensus policy remained the legacy control. Lexical-only,
+BGE-base dense-only, graph expansion, candidate count, prompt compiler, and
+token budget were held constant on the same first-20-contract, 231-question
+exploratory CUAD slice.
+
+```text
+lexical weight   consensus   recall   mean query path
+0.25             0.000       0.727        46.2 ms
+0.25             0.005       0.727        46.5 ms
+0.25             0.010       0.727        46.2 ms
+0.50             0.000       0.729        46.5 ms
+0.50             0.005       0.729        46.3 ms
+0.50             0.010       0.729        46.2 ms
+1.00             0.000       0.719        45.7 ms
+1.00             0.005       0.719        46.0 ms
+1.00             0.010       0.719        46.9 ms
+
+controls:
+BGE-base dense-only                 0.731 recall, 2436 mean prefill
+legacy equal-weight hybrid          0.719 recall, 2505 mean prefill
+best swept hybrid (0.50 / 0.000)    0.729 recall, 2490 mean prefill
+```
+
+**Found:** reducing lexical influence repaired most of the legacy hybrid loss,
+but no grid point beat the simpler dense-only policy. The best arm was 0.2
+absolute recall points lower and spent 54 more mean prompt tokens. Consensus
+bonus values in the tested range changed neither recall nor the winning policy;
+the earlier suspicion that the `0.1` bonus was the primary cause was therefore
+too strong. Equal lexical weight was the consequential variable on this slice.
+
+The category trade is also not a hidden win. The best hybrid improved Document
+Name (0.750 → 0.850), IP Ownership Assignment (0.467 → 0.533), Governing Law
+(0.941 → 1.000), and Warranty Duration (0.500 → 0.583), but harmed
+Post-Termination Services (0.542 → 0.250), Competitive Restriction Exception
+(1.000 → 0.833), Expiration Date (0.824 → 0.765), and Non-Compete
+(1.000 → 0.700). It still recalled none of Joint IP Ownership or
+Non-Transferable License.
+
+**Decision:** do not promote weighted hybrid RRF. Advance BGE-base dense-only as
+the leading semantic policy and retain BM25/direct lookup as separate fast paths
+and evaluation controls, not as an always-on fused ranking. Keep the parameterized
+fusion API and `--fusion-sweep` harness for a later frozen held-out split or a
+query router that can invoke lexical retrieval selectively. The current first-20
+slice remains exploratory, so this selects the next implementation candidate; it
+does not establish final production quality.
+
+**Learned:** complementary retrievers do not imply that always-on rank fusion is
+better. Here BM25 recovers several exact-language categories but displaces more
+semantic evidence than it adds under the fixed seed and prompt budgets. Routing
+is now a better hypothesis than further global weight tuning.
+
+**Spec:** plan §8.6 (TTFT), §8.10 (candidate fusion), §8.13 (query plans),
+§14.5 (fair ablations), §18 Phase 4
+
+---
+
+## 2026-08-13 — Persisted BGE-base vectors remove restart re-encoding
+
+**Built:** the first daemon production path for the encoder selected by the
+retrieval ablations. `lawosd --semantic-retrieval` loads quantized BGE-base v1.5
+snapshot `738cad1c108e2f23649db9e44b2eab988626493b`, refuses an unapproved
+revision, applies the retrieval instruction only to queries, and routes dense-
+only candidates through the same `answer_with_retriever` boundary used by the
+evaluation harness. Direct address and definition plans still resolve without
+neural ranking; exhaustive plans retain their full-coverage or safe-positive
+semantics.
+
+The dense index now has a portable binary representation rather than being an
+unrecoverable in-memory object. A `.lawdense` artifact contains:
+
+- format magic and schema version;
+- the full parsed-document revision;
+- the full encoder/configuration identity;
+- vector dimension and ordered `(NodeId, vector)` rows; and
+- SHA-256 over the complete payload.
+
+Mounting recomputes the document revision and eligible node sequence, checks the
+model identity and dimensions, rejects non-finite or non-normalized vectors, and
+verifies the checksum before returning an index. The daemon cache filename is
+itself content-addressed over source-derived `DocumentId` plus encoder identity.
+Missing or invalid derived data is rebuilt under the shared encoder lock and
+published by write, `fsync`, atomic rename, and parent-directory `fsync`.
+Another compilation thread rechecks the cache after acquiring the encoder lock
+so it does not redundantly encode the same document.
+
+**Measured:** release mode on the substantial Cerence CUAD IP agreement, with
+the ONNX encoder already loaded in each daemon instance so the measurement
+isolates document preparation:
+
+```text
+BGE-base-Q cold document compile        9,042.6 ms
+restart parse + validated index mount       4.8 ms
+persisted artifact                         231.8 KiB
+```
+
+The restart path was approximately 1,884× faster and an end-to-end daemon test
+queried the mounted index for governing law and recovered the Delaware clause.
+Deterministic injected-encoder tests also prove that a restart performs no
+document encoding, query encoding still occurs, checksum corruption triggers
+one rebuild, and the atomically replaced artifact survives the following
+restart.
+
+**Boundary:** this is a content-addressed derived sidecar, not yet the complete
+plan §8.14 `.lawdoc` package. The source is still cleaned and parsed and the
+legal graph and BM25 index are still rebuilt on restart. That remaining work is
+small in this profile but must eventually move into the versioned document
+package. The semantic path stays opt-in until the encoder is distributed as a
+signed runtime artifact and the 20-contract exploratory result is confirmed on
+a frozen held-out split.
+
+**Learned:** exact scan was never the expensive part. Persisting 232 KiB of node
+vectors turns an eleven-second document-encoder pass into a millisecond-scale
+validated mount without weakening document/model identity checks. This is the
+right optimization boundary; ANN would not have addressed restart cost.
+
+**Spec:** plan §8.6 (time to evidence), §8.9 (one-vector control), §8.14
+(compiled artifacts), §8.17 (revision pinning), §18 Phase 4

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,13 +17,15 @@ use lawos_protocol::{
     PreparationMetrics, SubmissionControl,
 };
 use lawprompt::PromptCompiler;
-use lawsearch::Index;
 use lawsearch::analyze::AnalyzeOptions;
+use lawsearch::{DenseEncoder, DenseIndex, Index, SemanticError};
 use lawtoken::LawTokenizer;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::scheduler::SubmissionRequest;
+
+static TEMP_ARTIFACT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Public result of compiling or mounting one immutable source.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +46,8 @@ struct CompiledDocument {
     document: LawDocument,
     graph: LegalGraph,
     index: Index,
+    dense_index: Option<DenseIndex>,
+    _dense_cache_hit: bool,
     load_time: Duration,
     prepare_time: Duration,
 }
@@ -70,6 +76,24 @@ pub enum DocumentError {
     /// The canonical tokenizer could not be loaded.
     #[error("loading canonical tokenizer: {0}")]
     Tokenizer(#[source] anyhow::Error),
+    /// The shared semantic encoder mutex was poisoned.
+    #[error("semantic encoder lock poisoned")]
+    SemanticPoisoned,
+    /// Dense-index construction, validation, or query execution failed.
+    #[error(transparent)]
+    Semantic(#[from] SemanticError),
+    /// A semantic retrieval search failed after document preparation.
+    #[error("semantic retrieval failed: {0}")]
+    SemanticSearch(#[source] lawsearch::SearchError),
+    /// A persisted dense-index cache file could not be read or committed.
+    #[error("dense-index cache I/O failed: {0}")]
+    DenseCacheIo(#[source] std::io::Error),
+}
+
+struct DenseRuntime {
+    encoder: Mutex<Box<dyn DenseEncoder + Send>>,
+    model_id: String,
+    index_cache_dir: PathBuf,
 }
 
 /// Thread-safe document registry and canonical prompt compiler owned by `lawosd`.
@@ -79,6 +103,7 @@ pub struct DocumentService {
     compiler: Arc<PromptCompiler>,
     answer_options: Arc<AnswerOptions>,
     mount_roots: Arc<Vec<PathBuf>>,
+    dense_runtime: Option<Arc<DenseRuntime>>,
 }
 
 impl DocumentService {
@@ -108,6 +133,7 @@ impl DocumentService {
             compiler: Arc::new(compiler),
             answer_options: Arc::new(answer_options),
             mount_roots: Arc::new(Vec::new()),
+            dense_runtime: None,
         })
     }
 
@@ -115,6 +141,24 @@ impl DocumentService {
     #[must_use]
     pub fn with_mount_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.mount_roots = Arc::new(roots);
+        self
+    }
+
+    /// Enables dense-only semantic retrieval with content-addressed persisted
+    /// indexes. Existing direct-address, definition, and exhaustive safety
+    /// plans remain owned by the evidence router.
+    #[must_use]
+    pub fn with_dense_retrieval(
+        mut self,
+        encoder: impl DenseEncoder + Send + 'static,
+        index_cache_dir: PathBuf,
+    ) -> Self {
+        let model_id = encoder.model_id().to_owned();
+        self.dense_runtime = Some(Arc::new(DenseRuntime {
+            encoder: Mutex::new(Box::new(encoder)),
+            model_id,
+            index_cache_dir,
+        }));
         self
     }
 
@@ -184,6 +228,12 @@ impl DocumentService {
         let document = lawdoc::parse_cleaned(&cleaned);
         let graph = LegalGraph::build(&document);
         let index = Index::build(&document, &AnalyzeOptions::default());
+        let (dense_index, dense_cache_hit) = if let Some(runtime) = &self.dense_runtime {
+            let (dense, cache_hit) = runtime.load_or_build(&document, &document_id)?;
+            (Some(dense), cache_hit)
+        } else {
+            (None, false)
+        };
         let compiled = Arc::new(CompiledDocument {
             document_id: document_id.clone(),
             _source_name: source_name,
@@ -192,6 +242,8 @@ impl DocumentService {
             document,
             graph,
             index,
+            dense_index,
+            _dense_cache_hit: dense_cache_hit,
             load_time,
             prepare_time: prepare_started.elapsed(),
         });
@@ -233,14 +285,7 @@ impl DocumentService {
             },
             ..self.answer_options.as_ref().clone()
         };
-        let answered = lawevidence::answer(
-            &compiled.document,
-            &compiled.graph,
-            &compiled.index,
-            &question,
-            &self.compiler,
-            &options,
-        )?;
+        let answered = self.answer(&compiled, &question, &options)?;
         let included: Vec<_> = answered.package.included().collect();
         let qualifier_review_indices = included
             .iter()
@@ -295,6 +340,150 @@ impl DocumentService {
             control,
         })
     }
+
+    fn answer(
+        &self,
+        compiled: &CompiledDocument,
+        question: &str,
+        options: &AnswerOptions,
+    ) -> Result<lawevidence::Answered, DocumentError> {
+        let (Some(dense_index), Some(runtime)) =
+            (compiled.dense_index.as_ref(), self.dense_runtime.as_ref())
+        else {
+            return lawevidence::answer(
+                &compiled.document,
+                &compiled.graph,
+                &compiled.index,
+                question,
+                &self.compiler,
+                options,
+            )
+            .map_err(DocumentError::from);
+        };
+        let mut encoder = runtime
+            .encoder
+            .lock()
+            .map_err(|_| DocumentError::SemanticPoisoned)?;
+        lawevidence::answer_with_retriever(
+            &compiled.document,
+            &compiled.graph,
+            question,
+            &self.compiler,
+            options,
+            |query| {
+                lawsearch::search_semantic(
+                    dense_index,
+                    &compiled.document,
+                    query,
+                    &options.analyze,
+                    encoder.as_mut(),
+                )
+            },
+        )
+        .map_err(|error| match error {
+            lawevidence::AnswerError::Retrieval(error) => DocumentError::SemanticSearch(error),
+            lawevidence::AnswerError::Compile(error) => DocumentError::Prompt(error),
+        })
+    }
+}
+
+impl DenseRuntime {
+    fn load_or_build(
+        &self,
+        document: &LawDocument,
+        document_id: &DocumentId,
+    ) -> Result<(DenseIndex, bool), DocumentError> {
+        let path = self.cache_path(document_id);
+        if let Some(index) = self.try_load(&path, document)? {
+            return Ok((index, true));
+        }
+
+        // Serialize builds through the encoder session. Recheck after acquiring
+        // the lock because another document-compilation thread may have filled
+        // the same content-addressed cache while this thread waited.
+        let mut encoder = self
+            .encoder
+            .lock()
+            .map_err(|_| DocumentError::SemanticPoisoned)?;
+        if let Some(index) = self.try_load(&path, document)? {
+            return Ok((index, true));
+        }
+        let index = DenseIndex::build(document, encoder.as_mut())?;
+        let bytes = index.to_bytes()?;
+        atomic_write(&path, &bytes).map_err(DocumentError::DenseCacheIo)?;
+        Ok((index, false))
+    }
+
+    fn try_load(
+        &self,
+        path: &Path,
+        document: &LawDocument,
+    ) -> Result<Option<DenseIndex>, DocumentError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(DocumentError::DenseCacheIo(error)),
+        };
+        match DenseIndex::from_bytes(document, &self.model_id, &bytes) {
+            Ok(index) => Ok(Some(index)),
+            Err(error) => {
+                eprintln!(
+                    "ignoring invalid dense-index cache {}: {error}; rebuilding",
+                    path.display()
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn cache_path(&self, document_id: &DocumentId) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(b"lawos.dense-index-cache-key.v1\0");
+        hasher.update(document_id.0.as_bytes());
+        hasher.update([0]);
+        hasher.update(self.model_id.as_bytes());
+        let key = hex_digest(&hasher.finalize());
+        self.index_cache_dir.join(format!("{key}.lawdense"))
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "dense-index cache path has no parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "dense-index cache path has no UTF-8 file name",
+            )
+        })?;
+    let sequence = TEMP_ARTIFACT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn receipt(handle: &DocumentHandle, compiled: &CompiledDocument) -> DocumentReceipt {
@@ -309,8 +498,11 @@ fn source_digest(source: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"lawos.document.v1\0");
     hasher.update(source);
-    hasher
-        .finalize()
+    hex_digest(&hasher.finalize())
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes
         .iter()
         .fold(String::with_capacity(64), |mut digest, byte| {
             write!(digest, "{byte:02x}").unwrap_or_else(|_| unreachable!());

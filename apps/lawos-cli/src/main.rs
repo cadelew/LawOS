@@ -5,6 +5,7 @@
 //! because it measures retrieval rather than generation quality.
 
 mod export;
+mod semantic;
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -25,8 +26,11 @@ use lawos_protocol::{
     ServerMessage, SubmissionControl, Workflow, read_frame, write_frame,
 };
 use lawprompt::PromptCompiler;
-use lawsearch::Index;
 use lawsearch::analyze::{AnalyzeOptions, analyze};
+use lawsearch::{
+    DenseEncoder, DenseIndex, FusionParams, Index, LateInteractionEncoder, LateInteractionIndex,
+    RetrievalCandidate, SearchError,
+};
 use lawtoken::LawTokenizer;
 
 #[derive(Parser)]
@@ -115,6 +119,24 @@ enum Command {
         /// Maximum canonical prompt tokens after evidence compilation.
         #[arg(long, default_value_t = 6000)]
         token_budget: usize,
+        /// Also run one-vector dense and BM25+dense hybrid retrieval.
+        #[arg(long)]
+        semantic: bool,
+        /// One-vector encoder used by --semantic and as the --colbert control.
+        #[arg(long, value_enum, default_value_t = semantic::DenseModel::BgeSmall)]
+        semantic_model: semantic::DenseModel,
+        /// Run the frozen lexical-weight × consensus-bonus RRF grid. Implies --semantic.
+        #[arg(long)]
+        fusion_sweep: bool,
+        /// Also run native BGE-M3 `MaxSim` and BM25+`MaxSim` retrieval. Implies --semantic.
+        #[arg(long)]
+        colbert: bool,
+        /// Cache directory for the local ONNX embedding model.
+        #[arg(long, default_value = "artifacts/models/embeddings/fastembed")]
+        semantic_cache: PathBuf,
+        /// CPU threads used by the ONNX embedding encoder.
+        #[arg(long, default_value_t = 4)]
+        semantic_threads: usize,
     },
 }
 
@@ -177,13 +199,30 @@ fn main() -> Result<()> {
             categories,
             max_seeds,
             token_budget,
+            semantic,
+            semantic_model,
+            fusion_sweep,
+            colbert,
+            semantic_cache,
+            semantic_threads,
         } => {
             let filter: Option<Vec<String>> = categories.map(|raw| {
                 raw.split(',')
                     .map(|name| name.trim().to_lowercase())
                     .collect()
             });
-            eval(limit, filter.as_deref(), max_seeds, token_budget)
+            eval(
+                limit,
+                filter.as_deref(),
+                max_seeds,
+                token_budget,
+                semantic || colbert || fusion_sweep,
+                semantic_model,
+                fusion_sweep,
+                colbert,
+                &semantic_cache,
+                semantic_threads,
+            )
         }
         Command::ExportSft {
             limit,
@@ -570,21 +609,97 @@ fn question_for(category: &str, label: &laweval::corpus::Labelled) -> String {
     label.question.clone()
 }
 
+struct FusionSweepArm {
+    label: String,
+    params: FusionParams,
+    report: Report,
+    timings: Vec<StageTimings>,
+}
+
+/// Fixed before the 20-contract run: three lexical weights crossed with three
+/// consensus bonuses. The semantic weight, RRF constant, and direct-match bonus
+/// stay fixed so the sweep changes only the two suspect fusion terms.
+fn fusion_sweep_arms() -> Vec<FusionSweepArm> {
+    [0.25, 0.5, 1.0]
+        .into_iter()
+        .flat_map(|lexical_weight| {
+            [0.0, 0.005, 0.01].into_iter().map(move |consensus_bonus| {
+                FusionSweepArm {
+                    label: format!(
+                        "RRF lexical={lexical_weight:.3} semantic=1.000 consensus={consensus_bonus:.3}"
+                    ),
+                    params: FusionParams {
+                        lexical_weight,
+                        semantic_weight: 1.0,
+                        consensus_bonus,
+                        ..FusionParams::default()
+                    },
+                    report: Report::default(),
+                    timings: Vec::new(),
+                }
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn eval(
     limit: usize,
     categories: Option<&[String]>,
     max_seeds: usize,
     token_budget: usize,
+    with_semantic: bool,
+    dense_model: semantic::DenseModel,
+    with_fusion_sweep: bool,
+    with_colbert: bool,
+    semantic_cache: &Path,
+    semantic_threads: usize,
 ) -> Result<()> {
     let labels = repo_root().join("artifacts/corpus/cuad-labels.json");
     let corpus = Corpus::load(&labels).map_err(|error| anyhow::anyhow!("{error}"))?;
     let text_dir = repo_root().join("artifacts/corpus/CUAD_v1/full_contract_txt");
     let compiler = compiler()?;
     let analyze_options = AnalyzeOptions::default();
+    let cache = if semantic_cache.is_absolute() {
+        semantic_cache.to_path_buf()
+    } else {
+        repo_root().join(semantic_cache)
+    };
+    let mut semantic_encoder = with_semantic
+        .then(|| semantic::LocalDenseEncoder::load(dense_model, cache.clone(), semantic_threads))
+        .transpose()?;
+    if let Some(encoder) = semantic_encoder.as_ref() {
+        println!("semantic encoder: {}", encoder.model_id());
+    }
+    let mut late_encoder = with_colbert
+        .then(|| semantic::BgeM3LateEncoder::load(cache.clone(), semantic_threads))
+        .transpose()?;
+    if let Some(encoder) = late_encoder.as_ref() {
+        println!("late-interaction encoder: {}", encoder.model_id());
+    }
 
     let mut pipeline = Report::default();
+    let mut dense_pipeline = Report::default();
+    let mut hybrid_pipeline = Report::default();
+    let mut fusion_arms = with_fusion_sweep
+        .then(fusion_sweep_arms)
+        .unwrap_or_default();
+    let mut late_pipeline = Report::default();
+    let mut hybrid_late_pipeline = Report::default();
     let mut baseline = Report::default();
     let mut timings = Vec::new();
+    let mut dense_timings = Vec::new();
+    let mut hybrid_timings = Vec::new();
+    let mut late_timings = Vec::new();
+    let mut hybrid_late_timings = Vec::new();
+    let mut dense_index_build = std::time::Duration::ZERO;
+    let mut dense_index_bytes = 0usize;
+    let mut dense_documents = 0usize;
+    let mut late_index_build = std::time::Duration::ZERO;
+    let mut late_index_bytes = 0usize;
+    let mut late_index_tokens = 0usize;
+    let mut late_documents = 0usize;
     let mut evaluated = 0usize;
 
     for document_labels in corpus.documents.iter().take(limit) {
@@ -599,6 +714,29 @@ fn eval(
         let graph = LegalGraph::build(&document);
         let index = Index::build(&document, &analyze_options);
         let chunks = chunk(&cleaned.text, &ChunkOptions::default(), &analyze_options);
+        let dense_index = if let Some(encoder) = semantic_encoder.as_mut() {
+            let started = Instant::now();
+            let dense = DenseIndex::build(&document, encoder)
+                .map_err(|error| anyhow::anyhow!("building dense index: {error}"))?;
+            dense_index_build += started.elapsed();
+            dense_index_bytes = dense_index_bytes.saturating_add(dense.vector_bytes());
+            dense_documents += 1;
+            Some(dense)
+        } else {
+            None
+        };
+        let late_index = if let Some(encoder) = late_encoder.as_mut() {
+            let started = Instant::now();
+            let late = LateInteractionIndex::build(&document, encoder)
+                .map_err(|error| anyhow::anyhow!("building late-interaction index: {error}"))?;
+            late_index_build += started.elapsed();
+            late_index_bytes = late_index_bytes.saturating_add(late.vector_bytes());
+            late_index_tokens = late_index_tokens.saturating_add(late.token_count());
+            late_documents += 1;
+            Some(late)
+        } else {
+            None
+        };
 
         for (category, label) in &document_labels.categories {
             if let Some(filter) = categories
@@ -629,6 +767,145 @@ fn eval(
             pipeline.record(category, &spans, &retrieved, prefill);
             timings.push(stages);
 
+            if let (Some(dense_index), Some(encoder)) =
+                (dense_index.as_ref(), semantic_encoder.as_mut())
+            {
+                let (dense_spans, dense_prefill, dense_stages) = run_pipeline_with_retriever(
+                    &PipelineInputs {
+                        document: &document,
+                        graph: &graph,
+                        index: &index,
+                        cleaned: &cleaned,
+                        compiler: &compiler,
+                        analyze_options: &analyze_options,
+                        max_seeds,
+                        token_budget,
+                    },
+                    &question,
+                    |query| {
+                        lawsearch::search_semantic(
+                            dense_index,
+                            &document,
+                            query,
+                            &analyze_options,
+                            encoder,
+                        )
+                    },
+                )?;
+                dense_pipeline.record(category, &spans, &dense_spans, dense_prefill);
+                dense_timings.push(dense_stages);
+
+                let (hybrid_spans, hybrid_prefill, hybrid_stages) = run_pipeline_with_retriever(
+                    &PipelineInputs {
+                        document: &document,
+                        graph: &graph,
+                        index: &index,
+                        cleaned: &cleaned,
+                        compiler: &compiler,
+                        analyze_options: &analyze_options,
+                        max_seeds,
+                        token_budget,
+                    },
+                    &question,
+                    |query| {
+                        lawsearch::search_hybrid(
+                            &index,
+                            dense_index,
+                            &document,
+                            query,
+                            &analyze_options,
+                            encoder,
+                        )
+                    },
+                )?;
+                hybrid_pipeline.record(category, &spans, &hybrid_spans, hybrid_prefill);
+                hybrid_timings.push(hybrid_stages);
+
+                for arm in &mut fusion_arms {
+                    let (sweep_spans, sweep_prefill, sweep_stages) = run_pipeline_with_retriever(
+                        &PipelineInputs {
+                            document: &document,
+                            graph: &graph,
+                            index: &index,
+                            cleaned: &cleaned,
+                            compiler: &compiler,
+                            analyze_options: &analyze_options,
+                            max_seeds,
+                            token_budget,
+                        },
+                        &question,
+                        |query| {
+                            lawsearch::search_hybrid_with_params(
+                                &index,
+                                dense_index,
+                                &document,
+                                query,
+                                &analyze_options,
+                                encoder,
+                                &arm.params,
+                            )
+                        },
+                    )?;
+                    arm.report
+                        .record(category, &spans, &sweep_spans, sweep_prefill);
+                    arm.timings.push(sweep_stages);
+                }
+            }
+
+            if let (Some(late_index), Some(encoder)) = (late_index.as_ref(), late_encoder.as_mut())
+            {
+                let (late_spans, late_prefill, late_stages) = run_pipeline_with_retriever(
+                    &PipelineInputs {
+                        document: &document,
+                        graph: &graph,
+                        index: &index,
+                        cleaned: &cleaned,
+                        compiler: &compiler,
+                        analyze_options: &analyze_options,
+                        max_seeds,
+                        token_budget,
+                    },
+                    &question,
+                    |query| {
+                        lawsearch::search_late_interaction(
+                            late_index,
+                            &document,
+                            query,
+                            &analyze_options,
+                            encoder,
+                        )
+                    },
+                )?;
+                late_pipeline.record(category, &spans, &late_spans, late_prefill);
+                late_timings.push(late_stages);
+
+                let (hybrid_spans, hybrid_prefill, hybrid_stages) = run_pipeline_with_retriever(
+                    &PipelineInputs {
+                        document: &document,
+                        graph: &graph,
+                        index: &index,
+                        cleaned: &cleaned,
+                        compiler: &compiler,
+                        analyze_options: &analyze_options,
+                        max_seeds,
+                        token_budget,
+                    },
+                    &question,
+                    |query| {
+                        lawsearch::search_hybrid_late_interaction(
+                            &index,
+                            late_index,
+                            &document,
+                            query,
+                            &analyze_options,
+                            encoder,
+                        )
+                    },
+                )?;
+                hybrid_late_pipeline.record(category, &spans, &hybrid_spans, hybrid_prefill);
+                hybrid_late_timings.push(hybrid_stages);
+            }
+
             // Budget-matched to what the pipeline just spent. Comparing recall at
             // different prefill costs measures nothing: any retriever wins by
             // sending more text.
@@ -646,6 +923,23 @@ fn eval(
     }
 
     print_report("section-first + graph", &pipeline);
+    if with_semantic {
+        print_report(
+            &format!("one-vector {} + graph", dense_model.label()),
+            &dense_pipeline,
+        );
+        print_report(
+            &format!("BM25 + {} RRF + graph", dense_model.label()),
+            &hybrid_pipeline,
+        );
+        if !fusion_arms.is_empty() {
+            print_fusion_sweep(&fusion_arms, dense_model.label());
+        }
+    }
+    if with_colbert {
+        print_report("BGE-M3 MaxSim + graph", &late_pipeline);
+        print_report("BM25 + BGE-M3 MaxSim RRF + graph", &hybrid_late_pipeline);
+    }
     print_report("fixed 512-token chunks", &baseline);
 
     println!("\nquestions evaluated: {evaluated}");
@@ -654,7 +948,39 @@ fn eval(
         CacheState::Cold
     );
     if let Some(mean) = mean_time_to_evidence(&timings) {
-        println!("mean time to first evidence: {mean:.1} ms");
+        println!("mean lexical time to first evidence: {mean:.1} ms");
+    }
+    if let Some(mean) = mean_time_to_evidence(&dense_timings) {
+        println!("mean dense time to first evidence: {mean:.1} ms");
+    }
+    if let Some(mean) = mean_time_to_evidence(&hybrid_timings) {
+        println!("mean hybrid time to first evidence: {mean:.1} ms");
+    }
+    if let Some(mean) = mean_time_to_evidence(&late_timings) {
+        println!("mean MaxSim time to first evidence: {mean:.1} ms");
+    }
+    if let Some(mean) = mean_time_to_evidence(&hybrid_late_timings) {
+        println!("mean hybrid MaxSim time to first evidence: {mean:.1} ms");
+    }
+    if dense_documents > 0 {
+        let count = u32::try_from(dense_documents).unwrap_or(u32::MAX);
+        let vector_bytes = u32::try_from(dense_index_bytes).unwrap_or(u32::MAX);
+        println!(
+            "dense index build: {:.1} ms/document, {:.1} KiB/document uncompressed vectors",
+            dense_index_build.as_secs_f64() * 1000.0 / f64::from(count),
+            f64::from(vector_bytes) / f64::from(count) / 1024.0,
+        );
+    }
+    if late_documents > 0 {
+        let count = u32::try_from(late_documents).unwrap_or(u32::MAX);
+        let vector_bytes = u32::try_from(late_index_bytes).unwrap_or(u32::MAX);
+        let token_count = u32::try_from(late_index_tokens).unwrap_or(u32::MAX);
+        println!(
+            "MaxSim index build: {:.1} ms/document, {:.1} MiB/document, {:.0} token vectors/document",
+            late_index_build.as_secs_f64() * 1000.0 / f64::from(count),
+            f64::from(vector_bytes) / f64::from(count) / 1_048_576.0,
+            f64::from(token_count) / f64::from(count),
+        );
     }
     println!(
         "labels rejected by the prep script: {} of {}",
@@ -684,17 +1010,26 @@ struct PipelineInputs<'a> {
 }
 
 fn run_pipeline(inputs: &PipelineInputs<'_>, question: &str) -> Result<PipelineRun> {
+    run_pipeline_with_retriever(inputs, question, |query| {
+        lawsearch::search(inputs.index, inputs.document, query, inputs.analyze_options)
+    })
+}
+
+fn run_pipeline_with_retriever(
+    inputs: &PipelineInputs<'_>,
+    question: &str,
+    retrieve: impl FnMut(&str) -> Result<Vec<RetrievalCandidate>, SearchError>,
+) -> Result<PipelineRun> {
     let PipelineInputs {
         document,
         graph,
-        index,
+        index: _,
         cleaned,
         compiler,
         analyze_options,
         max_seeds,
         token_budget,
     } = *inputs;
-    let started = Instant::now();
     let options = AnswerOptions {
         compile: CompileOptions {
             token_budget,
@@ -704,9 +1039,9 @@ fn run_pipeline(inputs: &PipelineInputs<'_>, question: &str) -> Result<PipelineR
         max_seeds,
         ..AnswerOptions::default()
     };
-    let answered = lawevidence::answer(document, graph, index, question, compiler, &options)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let compilation = started.elapsed();
+    let answered =
+        lawevidence::answer_with_retriever(document, graph, question, compiler, &options, retrieve)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     let spans = answered
         .package
@@ -719,8 +1054,10 @@ fn run_pipeline(inputs: &PipelineInputs<'_>, question: &str) -> Result<PipelineR
         spans,
         answered.package.token_count,
         StageTimings {
-            compilation,
-            ..StageTimings::default()
+            route: answered.timings.route,
+            retrieval: answered.timings.retrieval,
+            expansion: answered.timings.expansion,
+            compilation: answered.timings.compilation,
         },
     ))
 }
@@ -863,6 +1200,38 @@ fn print_report(name: &str, report: &Report) {
         for (category, recall) in weak.iter().take(8) {
             println!("    {:<44} {recall:.3}", truncate(category, 44));
         }
+    }
+}
+
+fn print_fusion_sweep(arms: &[FusionSweepArm], model: &str) {
+    println!("\n=== frozen fusion sweep + {model}");
+    println!(
+        "  {:>8}  {:>8}  {:>9}  {:>8}  {:>8}",
+        "lexical", "semantic", "consensus", "recall", "time ms"
+    );
+    for arm in arms {
+        println!(
+            "  {:>8.3}  {:>8.3}  {:>9.3}  {:>8.3}  {:>8.1}",
+            arm.params.lexical_weight,
+            arm.params.semantic_weight,
+            arm.params.consensus_bonus,
+            arm.report.overall_recall(),
+            mean_time_to_evidence(&arm.timings).unwrap_or(0.0),
+        );
+    }
+
+    let winner = arms.iter().max_by(|a, b| {
+        a.report
+            .overall_recall()
+            .total_cmp(&b.report.overall_recall())
+            .then_with(|| b.report.mean_prefill().total_cmp(&a.report.mean_prefill()))
+            .then_with(|| b.label.cmp(&a.label))
+    });
+    if let Some(winner) = winner {
+        print_report(
+            &format!("fusion sweep winner: {} + {model} + graph", winner.label),
+            &winner.report,
+        );
     }
 }
 

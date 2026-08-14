@@ -5,7 +5,7 @@
 //! reciprocal-rank fusion (plan §8.10):
 //!
 //! ```text
-//! fused(node) = sum over retrievers of 1 / (constant + rank(node))
+//! fused(node) = sum over retrievers of weight(retriever) / (constant + rank(node))
 //! ```
 //!
 //! Every candidate keeps the provenance of how it was found. That is not
@@ -19,6 +19,7 @@ use lawdoc::NodeId;
 
 use crate::bm25::Scored;
 use crate::phrase::PhraseHit;
+use crate::semantic::SemanticHit;
 
 /// One query term's contribution to a candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,14 @@ pub struct RetrievalCandidate {
     pub phrase_score: Option<f32>,
     /// Rank in the BM25 result list, from zero.
     pub bm25_rank: Option<u32>,
+    /// Rank in the one-vector semantic result list, from zero.
+    pub semantic_rank: Option<u32>,
+    /// Cosine similarity reported by the semantic retriever.
+    ///
+    /// This is provenance rather than a fusion weight. Dense similarity and
+    /// BM25 scores are not calibrated to the same scale, so fusion uses the
+    /// rank and preserves the raw value only for analysis.
+    pub semantic_score: Option<f32>,
     /// Combined score. Comparable only against other candidates for this query.
     pub fused_score: f32,
     /// Per-term detail, sorted by folded term.
@@ -57,6 +66,10 @@ pub struct RetrievalCandidate {
 pub struct FusionParams {
     /// The `k` in `1 / (k + rank)`. Damps the influence of top ranks.
     pub rrf_constant: f32,
+    /// Multiplier applied to phrase and BM25 reciprocal-rank contributions.
+    pub lexical_weight: f32,
+    /// Multiplier applied to semantic reciprocal-rank contributions.
+    pub semantic_weight: f32,
     /// Added when the query named the node directly.
     pub direct_bonus: f32,
     /// Added when more than one retriever found the node independently.
@@ -67,6 +80,8 @@ impl Default for FusionParams {
     fn default() -> Self {
         Self {
             rrf_constant: 60.0,
+            lexical_weight: 1.0,
+            semantic_weight: 1.0,
             direct_bonus: 1.0,
             consensus_bonus: 0.1,
         }
@@ -82,6 +97,22 @@ pub fn fuse(
     direct: &[NodeId],
     phrases: &[PhraseHit],
     lexical: &[Scored],
+    params: &FusionParams,
+) -> Vec<RetrievalCandidate> {
+    fuse_hybrid(direct, phrases, lexical, &[], params)
+}
+
+/// Combine direct, phrase, lexical, and one-vector semantic results.
+///
+/// The semantic contribution uses reciprocal rank exactly like BM25. Raw
+/// cosine similarity remains attached to the candidate for provenance but is
+/// never added to a lexical score whose scale has unrelated meaning.
+#[must_use]
+pub fn fuse_hybrid(
+    direct: &[NodeId],
+    phrases: &[PhraseHit],
+    lexical: &[Scored],
+    semantic: &[SemanticHit],
     params: &FusionParams,
 ) -> Vec<RetrievalCandidate> {
     let mut candidates: BTreeMap<NodeId, RetrievalCandidate> = BTreeMap::new();
@@ -103,16 +134,24 @@ pub fn fuse(
     let mut by_count: Vec<(NodeId, u32)> = counts.into_iter().collect();
     by_count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     for (rank, (node, count)) in by_count.into_iter().enumerate() {
-        let contribution = reciprocal(params.rrf_constant, rank);
+        let contribution = params.lexical_weight * reciprocal(params.rrf_constant, rank);
         let candidate = entry(&mut candidates, node);
         candidate.phrase_score = Some(count as f32);
         candidate.fused_score += contribution;
     }
 
     for (rank, scored) in lexical.iter().enumerate() {
-        let contribution = reciprocal(params.rrf_constant, rank);
+        let contribution = params.lexical_weight * reciprocal(params.rrf_constant, rank);
         let candidate = entry(&mut candidates, scored.node);
         candidate.bm25_rank = Some(u32::try_from(rank).unwrap_or(u32::MAX));
+        candidate.fused_score += contribution;
+    }
+
+    for (rank, scored) in semantic.iter().enumerate() {
+        let contribution = params.semantic_weight * reciprocal(params.rrf_constant, rank);
+        let candidate = entry(&mut candidates, scored.node);
+        candidate.semantic_rank = Some(u32::try_from(rank).unwrap_or(u32::MAX));
+        candidate.semantic_score = Some(scored.score);
         candidate.fused_score += contribution;
     }
 
@@ -120,7 +159,8 @@ pub fn fuse(
     for candidate in candidates.values_mut() {
         let retrievers = u8::from(candidate.direct_match)
             + u8::from(candidate.phrase_score.is_some())
-            + u8::from(candidate.bm25_rank.is_some());
+            + u8::from(candidate.bm25_rank.is_some())
+            + u8::from(candidate.semantic_rank.is_some());
         if retrievers > 1 {
             candidate.fused_score += params.consensus_bonus * f32::from(retrievers - 1);
         }
@@ -147,6 +187,8 @@ fn entry(
             direct_match: false,
             phrase_score: None,
             bm25_rank: None,
+            semantic_rank: None,
+            semantic_score: None,
             fused_score: 0.0,
             matched_terms: Vec::new(),
         })
@@ -156,4 +198,52 @@ fn entry(
 fn reciprocal(constant: f32, rank: usize) -> f32 {
     let rank = u32::try_from(rank).unwrap_or(u32::MAX);
     1.0 / (constant + rank as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retriever_weights_change_rank_without_discarding_provenance() {
+        let lexical = [
+            Scored {
+                node: NodeId(0),
+                score: 2.0,
+            },
+            Scored {
+                node: NodeId(1),
+                score: 1.0,
+            },
+        ];
+        let semantic = [
+            SemanticHit {
+                node: NodeId(1),
+                score: 0.9,
+            },
+            SemanticHit {
+                node: NodeId(0),
+                score: 0.8,
+            },
+        ];
+        let semantic_heavy = FusionParams {
+            lexical_weight: 0.25,
+            semantic_weight: 1.0,
+            consensus_bonus: 0.0,
+            ..FusionParams::default()
+        };
+        let candidates = fuse_hybrid(&[], &[], &lexical, &semantic, &semantic_heavy);
+
+        assert_eq!(candidates[0].node_id, NodeId(1));
+        assert_eq!(candidates[0].bm25_rank, Some(1));
+        assert_eq!(candidates[0].semantic_rank, Some(0));
+
+        let lexical_heavy = FusionParams {
+            lexical_weight: 1.0,
+            semantic_weight: 0.25,
+            ..semantic_heavy
+        };
+        let candidates = fuse_hybrid(&[], &[], &lexical, &semantic, &lexical_heavy);
+        assert_eq!(candidates[0].node_id, NodeId(0));
+    }
 }
